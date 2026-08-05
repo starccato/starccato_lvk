@@ -26,8 +26,8 @@
 #SBATCH --job-name=starccato_bwseed
 #SBATCH --account=oz303
 #SBATCH --array=0-71%24
-#SBATCH --cpus-per-task=4
-#SBATCH --mem=4G
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=8G
 # 1e6 iterations took ~1 h wall on the earlier cohort, so 4e6 needs ~4-5 h.
 # The request is generous because BayesWave checkpoints hourly: a job that hits
 # the wall is resumed by resubmitting the same array, but a job that fits first
@@ -57,8 +57,19 @@ BAYESWAVE_ENV=${BAYESWAVE_ENV:-/fred/oz980/avajpeyi/envs/bayeswave}
 
 BW_NITER=${BW_NITER:-4000000}
 BW_BURNIN=${BW_BURNIN:-400000}
-BW_NCHAIN=${BW_NCHAIN:-20}
-BW_THREADS=${BW_THREADS:-${SLURM_CPUS_PER_TASK:-4}}
+# 40 chains, not BayesWave's default 20. The ladder is geometric at spacing 1.2,
+# so 20 rungs top out at T=1.2^19~32, i.e. beta_min~0.03: thermodynamic
+# integration needs the integral over beta in [0,1], and everything below 0.03 --
+# where <lnL> moves fastest -- is extrapolated by the evidence spline rather than
+# sampled. With lnZ~6e5 and the differences of interest 10-100 nats, that stub
+# has to be right to one part in 1e4. 40 rungs both halve the spacing and push
+# T_max to ~1200 (beta_min~8e-4), shrinking the unsampled region ~40x.
+#
+# Threads scale with it so wall time is unchanged: BayesWave parallelises across
+# chains, so 40/8 is the same 5 chains per thread as the old 20/4. The cost is
+# CPU-hours, not turnaround.
+BW_NCHAIN=${BW_NCHAIN:-40}
+BW_THREADS=${BW_THREADS:-${SLURM_CPUS_PER_TASK:-8}}
 BW_CKPT_HRS=${BW_CKPT_HRS:-1.0}
 
 [[ -f "${TASK_FILE}" ]] || {
