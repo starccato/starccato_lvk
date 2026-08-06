@@ -64,6 +64,14 @@ MAX_MEAN_WHITENED_POWER=${MAX_MEAN_WHITENED_POWER:-10.0}
 # it reads these exact bundles to build its frames.
 KEEP_BUNDLES=${KEEP_BUNDLES:-}
 PREP_CLASSES=${PREP_CLASSES:-"noise inj_ccsn real_glitch"}
+# Decoders: a registered name, or the output directory of a locally trained
+# model (see starccato_lvk.analysis.model_registry). Defaults reproduce the
+# production campaign exactly; set GLITCH_MODEL=/path/to/out_blip_v2 to run
+# against the rebuilt blip prior. TIME_MARGINAL is opt-in (set to any
+# non-empty value) so existing campaign scripts are unaffected.
+SIGNAL_MODEL=${SIGNAL_MODEL:-ccsne}
+GLITCH_MODEL=${GLITCH_MODEL:-blip}
+TIME_MARGINAL=${TIME_MARGINAL:-}
 FLOW=${FLOW:-300}
 FMAX=${FMAX:-800}
 NUM_WARMUP=${NUM_WARMUP:-500}
@@ -135,7 +143,12 @@ RUNNER_ARGS=(
   --max-tree-depth "${MAX_TREE_DEPTH}"
   --map-num-starts "${MAP_NUM_STARTS}"
   --map-maxiter "${MAP_MAXITER}"
+  --signal-model "${SIGNAL_MODEL}"
+  --glitch-model "${GLITCH_MODEL}"
 )
+if [[ -n "${TIME_MARGINAL:-}" ]]; then
+  RUNNER_ARGS+=(--time-marginal)
+fi
 if [[ "${STAGE}" == "prep" || "${STAGE}" == "both" ]]; then
   read -r -a PREP_CLASS_ARRAY <<< "${PREP_CLASSES}"
   RUNNER_ARGS+=(--prep-classes "${PREP_CLASS_ARRAY[@]}")

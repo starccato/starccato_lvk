@@ -281,3 +281,96 @@ right population, which is the easiest thing to defend in review.
 - **Extraction band vs analysis band.** Extract wide (30-1024 Hz) so the model
   is not structurally band-limited, even though the analysis currently uses
   300-800 Hz.
+
+## Phase 1 RESULTS, 2026-08-06 -- blip-v2 trained and validated, gates pass
+
+Executed end to end: stratified O3a fetch (L1 214/214, H1 172/174 bundles) ->
+`build_blip_training_set.py` -> 213 cores -> `train-vae` (production ccsne
+config, verified field-for-field against the config stored inside the shipped
+`ccsne` weights, NOT `run_training_for_defaults.sh`, which is STALE: it says
+2000 epochs with stock defaults, whereas the shipped weights record epochs=1000,
+cycles=0, capacity 0->12, beta_capacity=5, seed=2, data_seed=0,
+normalize_decoder_output) -> validation on held-out O3b.
+
+Training set attrition (300-800 Hz, peak/floor >= 10):
+
+| ifo | bundles | after GPS dedup | after quality cut |
+|---|---|---|---|
+| L1 | 214 | 212 (-2) | **129** |
+| H1 | 172 | 148 (**-24**) | **84** |
+
+213 cores -> 426 waveforms after polarity augmentation. The H1 dedup removed 24
+rows (14% of that detector's sample): it is load-bearing, as the earlier note
+said.
+
+### The two planned gates are not on the same footing -- a third was needed
+
+Gate 1 scores against whole noisy 4 s segments, where a blip occupies ~512 of
+16384 samples, so its absolute FF is capped by the in-band signal fraction
+(~0.18 median). Gate 2 scores CLEAN padded waveforms, where the entire target
+norm sits inside the template window (~0.93). Reading "0.93 on CCSN vs 0.18 on
+blips" as a failure is an artifact of that mismatch, not a statement about the
+model. An initial pass here did read it that way and called Phase 1 failed;
+that call was wrong and is retracted.
+
+Gate 3 (`studies/blip_v2_validation.py --gate blipclean`) supplies the missing
+denominator: held-out O3b blips given exactly gate 2's clean-waveform treatment
+(same extraction recipe as the training set, PCA-denoised, un-whitened, padded,
+whitened by a real PSD). Only then are the two directions comparable.
+
+Paired per-target margins on clean targets:
+
+| | L1 | H1 |
+|---|---|---|
+| on clean blips: blip-v2 - ccsne | **+0.115** (47/49) | **+0.141** (40/40) |
+| on clean blips: blip-prod - ccsne | -0.022 (18/49) | +0.018 (26/40) |
+| on clean CCSN: ccsne - blip-v2 | +0.037 (58/60) | +0.043 (58/60) |
+| on clean CCSN: ccsne - blip-prod | +0.169 (58/60) | +0.154 (58/60) |
+
+Median FF, clean targets: blip-v2 fits blips 0.972 (L1) / 0.981 (H1) and CCSN
+0.928; the production decoder fits blips 0.827 / 0.844 and CCSN 0.781.
+
+**Verdict: both gates pass.** The production gengli decoder LOSES to ccsne on
+real L1 blips (18/49) -- it cannot claim its own population, which is precisely
+the defect this rebuild exists to fix. blip-v2 wins 47/49 and 40/40. Its 0.928
+fit to CCSN is not the model wandering onto signals: it fits blips better still.
+
+The signal-side cost is real but bounded. The ccsne-over-glitch margin on CCSN
+targets thins from ~+0.16 to ~+0.04, but the **win rate is unchanged at 58/60
+for both decoders** -- the sign of the discrimination survives in exactly as
+many cases; only the cushion narrows. A thinner margin is more fragile to
+noise, and a fitting factor cannot settle that. **Signal recall (Phase 2) is
+the deciding measurement**, and this thinned margin is the specific risk it
+must quantify. Do not reframe the manuscript before that number exists.
+
+### Two caller-side bugs fixed in `studies/build_blip_training_set.py`
+
+1. The un-whitened core was read back at the SEGMENT MIDPOINT while `unwhiten`
+   had placed it at `peak_idx` -- the peak-misalignment bug that `unwhiten`'s
+   no-default `centre_idx` exists to prevent, reintroduced one level up.
+   Measured on real O3a data: most peaks sit 0-5 samples off the midpoint, but
+   one of the first twelve L1 bundles was 841 samples off, past the 256-sample
+   half-width, so that event's training waveform was cut from a window the core
+   never occupied. Fixed via `_read_back_core`.
+2. `TrainValData.load` rejects any row with std <= `np.finfo(float).eps`
+   (2.2e-16) as "zero-variance". Raw strain is ~3e-22 and trips that guard
+   unconditionally, so training could not start. The builder now applies one
+   global rescale to O(1), which is inert: `load()` standardizes every row to
+   unit variance anyway.
+
+Also fixed in `slurm/blip_o3a_fetch.sh`, which had never been run: missing
+`module load gcc/12.3.0 python/3.11.3` (the venv links against the module's
+libpython), `--mem=4G` against a measured 7.3 GB per-event peak (set by reading
+one 4096 s strain frame; NOT cumulative -- 7.30 GB at 6 bundles vs 7.33 GB at
+18), and a 2 h limit against a ~2 h L1 runtime.
+
+### Open concern, not introduced here and not acted on
+
+`whiten_bundle` warns `median whitened band power 3.9 (mean 4.7) >> 1: the PSD
+does not describe the data` on many events (one L1 case reached 20.0). The PSD
+underestimates the noise, which inflates peak/floor and therefore biases the
+quality cut that selects the training set. Worth resolving before these numbers
+support a published claim.
+
+Artifacts: `/fred/oz303/avajpeyi/results/starccato_lvk/blip_v2/` (training set,
+weights, plots) and `.../blip_v2_validation/` (per-event FF CSVs, summaries).

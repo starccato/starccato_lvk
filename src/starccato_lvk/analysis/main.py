@@ -19,6 +19,8 @@ except ImportError:  # pragma: no cover - dependency fallback
 
 from starccato_jax.waveforms import MODELS, get_model
 
+from .model_registry import is_blip_like, model_label, resolve_model
+
 from .evidence import EvidenceResult, evidence_with_fallback
 from .jim_waveform import StarccatoJimWaveform, StarccatoGlitchWaveform
 from .jim_likelihood import (
@@ -820,7 +822,7 @@ def run_starccato_analysis(
     print("=" * 60)
 
     for model_index, model_type in enumerate(model_types):
-        model = get_model(model_type)
+        model = resolve_model(model_type)
         waveform = StarccatoJimWaveform(
             model=model, sample_rate=sample_rate, window=prepared.window
         )
@@ -870,7 +872,7 @@ def run_starccato_analysis(
                         num_chains,
                         chain_method=(
                             "sequential"
-                            if model_type.lower() == "blip"
+                            if is_blip_like(model_type)
                             else "vectorized"
                         ),
                     )
@@ -1116,7 +1118,7 @@ def run_bcr_posteriors(
         )
 
     # Coherent signal run
-    signal_model_obj = get_model(signal_model)
+    signal_model_obj = resolve_model(signal_model)
     signal_waveform = StarccatoJimWaveform(
         model=signal_model_obj,
         sample_rate=sample_rate,
@@ -1203,7 +1205,7 @@ def run_bcr_posteriors(
                 num_chains,
                 chain_method=(
                     "sequential"
-                    if signal_model.lower() == "blip"
+                    if is_blip_like(signal_model)
                     else "vectorized"
                 ),
             )
@@ -1372,7 +1374,7 @@ def run_bcr_posteriors(
     results["signal"]["logZ_err"] = signal_logZ_err
 
     # Glitch per detector
-    glitch_model_obj = get_model(glitch_model)
+    glitch_model_obj = resolve_model(glitch_model)
     results.setdefault("glitch_err", {})
     for det_index, det in enumerate(prepared.detectors, start=1):
         glitch_waveform = StarccatoGlitchWaveform(

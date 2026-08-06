@@ -27,8 +27,16 @@
 #SBATCH --job-name=starccato_blip_fetch
 #SBATCH --account=oz303
 #SBATCH --cpus-per-task=1
-#SBATCH --mem=4G
-#SBATCH --time=02:00:00
+# Measured peak RSS is ~7.3 GB, set by reading one 4096 s GWOSC strain frame
+# during PSD estimation. It is a PER-EVENT peak, not cumulative: 6 bundles peak
+# at 7.30 GB and 18 bundles at 7.33 GB, so this does not scale with --per-bin.
+# 4G (the original value) was OOM-killed within 25 s on the first bundle.
+#SBATCH --mem=12G
+# Measured on the local O3a mirror: ~33 s/bundle (PSD estimation dominates, not
+# the read), and L1's stratified sample is ~214 bundles -> ~2 h. 02:00:00 was
+# too tight; the job is idempotent (build_bundle reuses existing files) so a
+# resubmit after a timeout is safe, but 04:00:00 avoids needing one.
+#SBATCH --time=04:00:00
 #SBATCH --output=slurm/logs/blipfetch_%j.out
 #SBATCH --error=slurm/logs/blipfetch_%j.err
 
@@ -56,6 +64,11 @@ fi
 
 cd "${REPO_ROOT}"
 mkdir -p slurm/logs "${OUTDIR}"
+
+# The venv interpreter links against the module-provided libpython3.11.so, so the
+# module MUST be loaded before use -- omitting it fails with
+# "libpython3.11.so.1.0: cannot open shared object file".
+module load gcc/12.3.0 python/3.11.3
 
 # The one thing this script exists to set: read local mirrored strain for
 # ${RUN} instead of O3b (config.py's hardcoded default) and instead of the

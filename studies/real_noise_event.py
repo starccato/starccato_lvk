@@ -495,6 +495,8 @@ def analyse_manifest(
     map_maxiter=400,
     save_artifacts=False,
     time_marginal=False,
+    signal_model="ccsne",
+    glitch_model="blip",
 ) -> None:
     detectors = manifest["detectors"]
     flow, fmax = manifest["band"]
@@ -518,6 +520,8 @@ def analyse_manifest(
         "noise_scale_marginal": bool(nsm),
         "amplitude_marginal": True,
         "time_marginal": bool(time_marginal),
+        "signal_model": str(signal_model),
+        "glitch_model": str(glitch_model),
         "nested_fallback_num_live_points": 300,
         "nested_fallback_max_samples": 6000,
         "flow": float(flow),
@@ -563,8 +567,8 @@ def analyse_manifest(
                 outdir=str(analysis_dir),
                 bundle_paths=manifest["bundles"][cls],
                 extrinsic_params=manifest.get("sky"),
-                signal_model="ccsne",
-                glitch_model="blip",
+                signal_model=signal_model,
+                glitch_model=glitch_model,
                 flow=flow,
                 fmax=fmax,
                 num_warmup=num_warmup,
@@ -748,6 +752,12 @@ def main() -> None:
         ),
     )
     p.add_argument("--no-marginal", action="store_true")
+    # Either a registered decoder name or the output directory of a locally
+    # trained one (see starccato_lvk.analysis.model_registry). The Phase 2
+    # pilot needs this to run the rebuilt glitch prior (blip-v2) against the
+    # same events the production decoder was scored on.
+    p.add_argument("--signal-model", default="ccsne")
+    p.add_argument("--glitch-model", default="blip")
     p.add_argument(
         "--time-marginal",
         action="store_true",
@@ -975,6 +985,8 @@ def main() -> None:
             map_maxiter=args.map_maxiter,
             save_artifacts=args.save_artifacts,
             time_marginal=args.time_marginal,
+            signal_model=args.signal_model,
+            glitch_model=args.glitch_model,
         )
         # newSNR/chi^2 baseline: seconds per class, no sampling. Runs on every
         # prepared class (skips existing rows), so the last class task to

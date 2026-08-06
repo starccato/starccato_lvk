@@ -49,6 +49,9 @@ MAX_MEAN_WHITENED_POWER=${MAX_MEAN_WHITENED_POWER:-10.0}
 # Keep strain bundles after analysis (forwarded to slurm/real_noise.sh). Set
 # KEEP_BUNDLES=1 when BayesWave will run on the H1+L1 cohort afterwards.
 KEEP_BUNDLES=${KEEP_BUNDLES:-}
+SIGNAL_MODEL=${SIGNAL_MODEL:-}
+GLITCH_MODEL=${GLITCH_MODEL:-}
+TIME_MARGINAL=${TIME_MARGINAL:-}
 CLASSES=(noise inj_ccsn real_glitch)
 DATA_DIR=src/starccato_lvk/acquisition/io/data
 DEFAULT_COHORTS=("L1|L1" "H1|H1" "H1 L1|L1" "H1 L1|H1")
@@ -112,6 +115,12 @@ sbatch_array() {
   [[ -n ${SNR_REFERENCE_DET} ]] && exports+=",SNR_REFERENCE_DET=${SNR_REFERENCE_DET}"
   [[ -n ${REQUIRE_CLEAN_NOISE} ]] && exports+=",REQUIRE_CLEAN_NOISE=${REQUIRE_CLEAN_NOISE},MAX_MEAN_WHITENED_POWER=${MAX_MEAN_WHITENED_POWER}"
   [[ -n ${KEEP_BUNDLES} ]] && exports+=",KEEP_BUNDLES=${KEEP_BUNDLES}"
+  # Decoders and time marginalisation. Only forwarded when set, so an
+  # invocation that does not mention them submits exactly the production
+  # configuration real_noise.sh defaults to.
+  [[ -n ${SIGNAL_MODEL} ]] && exports+=",SIGNAL_MODEL=${SIGNAL_MODEL}"
+  [[ -n ${GLITCH_MODEL} ]] && exports+=",GLITCH_MODEL=${GLITCH_MODEL}"
+  [[ -n ${TIME_MARGINAL} ]] && exports+=",TIME_MARGINAL=${TIME_MARGINAL}"
   [[ -n ${dep} ]] && dep_arg=(--dependency="${dep}")
   # command substitution does not inherit errexit, so a failure (typically
   # QOSMaxSubmitJobPerUserLimit) must be caught explicitly here or a dependent
