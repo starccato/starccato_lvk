@@ -52,6 +52,8 @@ KEEP_BUNDLES=${KEEP_BUNDLES:-}
 SIGNAL_MODEL=${SIGNAL_MODEL:-}
 GLITCH_MODEL=${GLITCH_MODEL:-}
 TIME_MARGINAL=${TIME_MARGINAL:-}
+MEM=${MEM:-}
+JOB_TIME=${JOB_TIME:-}
 CLASSES=(noise inj_ccsn real_glitch)
 DATA_DIR=src/starccato_lvk/acquisition/io/data
 DEFAULT_COHORTS=("L1|L1" "H1|H1" "H1 L1|L1" "H1 L1|H1")
@@ -127,7 +129,14 @@ sbatch_array() {
   # array below would submit against an empty job id.
   # "${dep_arg[@]+...}" (not just "${dep_arg[@]}") because referencing an
   # EMPTY array under `set -u` is an unbound-variable error on bash < 4.4.
+  # --mem/--time on the command line override the script's #SBATCH directives.
+  # time marginalisation widens the likelihood (a +-25 ms shift grid in BOTH
+  # hypotheses), which pushed analysis past the default 8G and OOM-killed it.
+  local res_arg=()
+  [[ -n ${MEM} ]] && res_arg+=(--mem="${MEM}")
+  [[ -n ${JOB_TIME} ]] && res_arg+=(--time="${JOB_TIME}")
   sbatch --parsable --account="${SLURM_ACCOUNT}" ${dep_arg[@]+"${dep_arg[@]}"} \
+    ${res_arg[@]+"${res_arg[@]}"} \
     --array="${list}%${THROTTLE}" --export="${exports}" slurm/real_noise.sh
 }
 
