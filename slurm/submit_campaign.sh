@@ -52,6 +52,12 @@ KEEP_BUNDLES=${KEEP_BUNDLES:-}
 SIGNAL_MODEL=${SIGNAL_MODEL:-}
 GLITCH_MODEL=${GLITCH_MODEL:-}
 TIME_MARGINAL=${TIME_MARGINAL:-}
+# Override real_noise.sh's #SBATCH --mem / --time (directives cannot read the
+# environment, so these have to go on the sbatch command line). Needed for
+# TIME_MARGINAL runs: marginalising the transient time over +-25 ms in both
+# hypotheses raises peak RSS to a measured 14.2 GiB and runtime to ~19 min for
+# a single-detector noise event, against the script's stock 8G/30min, which
+# OOM-kills every task.
 MEM=${MEM:-}
 JOB_TIME=${JOB_TIME:-}
 CLASSES=(noise inj_ccsn real_glitch)
