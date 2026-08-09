@@ -31,11 +31,12 @@ import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 import numpy as np
 
 from starccato_lvk.analysis import run_bcr_posteriors
+from starccato_lvk.analysis.model_registry import model_label, resolve_model
 from starccato_lvk.analysis.multidet_data_prep import (
     prepare_multi_detector_data,
     whitened_band_power,
@@ -136,7 +137,12 @@ def _package_version(distribution: str) -> str | None:
 
 
 def _model_provenance(model_name: str) -> dict:
-    model = get_model(model_name)
+    # resolve_model, not get_model: a spec may be the directory of a locally
+    # trained decoder (blip-v2). Hashing get_model(name) instead would record
+    # the SHIPPED weights while the run actually used something else, making a
+    # rebuilt-prior campaign indistinguishable from a production one in its own
+    # provenance block -- the exact thing this block exists to prevent.
+    model = resolve_model(model_name)
     model_data = getattr(model, "_data", None)
     return {
         "model_name": model_name,
@@ -149,7 +155,7 @@ def _model_provenance(model_name: str) -> dict:
     }
 
 
-def _runtime_provenance() -> dict:
+def _runtime_provenance(models: Sequence[str] = ("ccsne", "blip")) -> dict:
     repo_root = Path(__file__).resolve().parents[1]
     return {
         "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -168,7 +174,7 @@ def _runtime_provenance() -> dict:
         },
         "git": {"starccato_lvk": _git_provenance(repo_root)},
         "models": {
-            name: _model_provenance(name) for name in ("ccsne", "blip")
+            model_label(spec): _model_provenance(spec) for spec in models
         },
     }
 
@@ -506,7 +512,7 @@ def analyse_manifest(
     index = manifest["index"]
     failures_dir = outdir / "failures"
     failures_dir.mkdir(parents=True, exist_ok=True)
-    analysis_provenance = _runtime_provenance()
+    analysis_provenance = _runtime_provenance((signal_model, glitch_model))
     sampler_config = {
         "engine": "nuts",
         "lnz_method": "morph",
