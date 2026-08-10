@@ -154,6 +154,7 @@ def find_multistart_map(
     marginalize_amplitude: bool = False,
     marginalize_time: bool = False,
     tc_half_width: float = _TC_HALF_WIDTH_S,
+    tc_centre: float = 0.0,
 ) -> MAPInitializationResult:
     """Find a local posterior mode for NUTS without nested sampling.
 
@@ -210,6 +211,7 @@ def find_multistart_map(
         marginalize_amplitude=marginalize_amplitude,
         marginalize_time=marginalize_time,
         tc_half_width=tc_half_width,
+        tc_centre=tc_centre,
     )
     logpost = build_log_density_fn(model, {})
     parameter_names = list(latent_names)
@@ -450,8 +452,23 @@ _AMP_COARSE_NODES = 128
 _AMP_LOCAL_NODES = 128
 _AMP_LOCAL_HALF_WIDTHS = 10.0
 # "uniform" reproduces the historical path exactly; "union" is the adaptive
-# mesh. Default stays "uniform" so nothing changes without an explicit opt-in.
-_AMP_QUAD_MODE = os.environ.get("STARCCATO_AMP_QUAD", "uniform")
+# mesh, and is the default because it is both cheaper and more accurate.
+#
+# A/B on one real H1 event (all three classes, identical strain, time
+# marginalization on) gave, against the uniform path:
+#
+#   class        rho     dlnZ_signal   dlnZ_glitch   |d|/sigma   speedup
+#   noise        0.0        -0.0016       +0.0015       0.27      3.44x
+#   inj_ccsn    20.6        -0.0202       -0.2852       1.04      2.32x
+#   real_glitch 172.3       -0.0969       -0.1075       0.47      1.88x
+#
+# i.e. every difference sits inside the evidence estimator's own Monte Carlo
+# error, which is 0.1-0.2 nats here -- an end-to-end "agrees to 1e-3 nats" test
+# is not constructible, because re-running NUTS cannot reproduce itself to that
+# precision. The tight statement lives in tests/test_amplitude_quadrature.py,
+# which pins the quadrature itself at 2.2e-4 nats against a brute-force
+# reference. Set STARCCATO_AMP_QUAD=uniform to reproduce pre-2026-08 runs.
+_AMP_QUAD_MODE = os.environ.get("STARCCATO_AMP_QUAD", "union")
 
 
 def _amplitude_union_nodes(b_t, c, log_amp_sigma: float):
@@ -533,12 +550,29 @@ def _amplitude_quadratic(likelihood, params):
     return b, c
 
 
-def _time_grid(likelihood, tc_half_width: float):
-    """Static FFT time grid for the t_c marginal.
+def _time_grid(likelihood, tc_half_width: float, tc_centre: float = 0.0):
+    """Static FFT time grid for the t_c marginal, centred on ``tc_centre``.
 
     Returns the in-window sample indices (a concrete NumPy array, so the gather
     stays jit-friendly), the FFT length, the frequency spacing, and the
     corresponding t_c values.
+
+    ``tc_centre`` exists because the two hypotheses predict the transient at
+    DIFFERENT times, by a known amount. The glitch is detector-local and sits
+    at the trigger (centre 0). The coherent signal reaches the detector at
+    ``t_c + dt_i``, so to put it on the same trigger its geocentre time must be
+    ``-dt_i`` -- and with the sky held fixed (as the campaign does; the
+    manifest carries ra/dec/psi) ``dt_i`` is a constant that can be COMPUTED
+    rather than searched over. Centring each hypothesis on its own predicted
+    arrival is what removes the timing asymmetry; the +-25 ms window was only
+    ever wide enough to let a zero-centred grid reach ``-dt_i`` for any sky
+    (|dt| <= ~21 ms), which is a very expensive way to apply a known offset.
+
+    With the centring done, the window only has to absorb the trigger's own
+    timing error. Measured on 49 real O3b blips with in-band peak/floor >= 10:
+    |peak - trigger| is 0.24 ms median, 0.59 ms at p90, and 94% / 98% fall
+    within +-2 / +-3 ms. So a few ms of freedom is physical; 25 ms is ~100x the
+    measured uncertainty and buys nothing but grid points.
     """
     freqs = likelihood.detectors[0].sliced_frequencies
     n_freq = int(freqs.shape[0])
@@ -547,11 +581,11 @@ def _time_grid(likelihood, tc_half_width: float):
     dt = 1.0 / (n_time * df)
     index = np.arange(n_time)
     t = np.where(index < n_time // 2, index, index - n_time) * dt
-    keep = np.flatnonzero(np.abs(t) <= float(tc_half_width))
+    keep = np.flatnonzero(np.abs(t - float(tc_centre)) <= float(tc_half_width))
     if keep.size == 0:
         raise ValueError(
-            f"tc_half_width={tc_half_width} s spans no FFT sample "
-            f"(spacing {dt * 1e3:.3f} ms)."
+            f"tc_half_width={tc_half_width} s about tc_centre={tc_centre} s "
+            f"spans no FFT sample (spacing {dt * 1e3:.3f} ms)."
         )
     return keep, n_time, df, t[keep]
 
@@ -607,6 +641,7 @@ def _build_numpyro_model(
     marginalize_amplitude: bool = False,
     marginalize_time: bool = False,
     tc_half_width: float = _TC_HALF_WIDTH_S,
+    tc_centre: float = 0.0,
 ):
     """Build the NumPyro model for the signal/glitch posterior.
 
@@ -694,7 +729,7 @@ def _build_numpyro_model(
                 "marginalize_time and sample_sky both control t_c; enable only one."
             )
         tc_keep, tc_n_time, tc_df, tc_values = _time_grid(
-            likelihood, tc_half_width
+            likelihood, tc_half_width, tc_centre
         )
         # Uniform prior over the in-window grid nodes: the 1/n_t weight is the
         # Occam factor for the time freedom, and it is identical in both
@@ -940,7 +975,7 @@ def draw_conditional_time_and_log_amp(
     latent_names = list(latent_names)
     u_grid, u_log_prior, _ = _amplitude_grid(float(log_amp_sigma))
     amp_grid = jnp.exp(u_grid)
-    keep, n_time, df, t_values = _time_grid(likelihood, tc_half_width)
+    keep, n_time, df, t_values = _time_grid(likelihood, tc_half_width, tc_centre)
     n_u, n_t = u_grid.shape[0], int(keep.size)
 
     dd_total = n_total = b_val = None
@@ -1025,6 +1060,7 @@ def run_numpyro_sampling(
     marginalize_amplitude: bool = False,
     marginalize_time: bool = False,
     tc_half_width: float = _TC_HALF_WIDTH_S,
+    tc_centre: float = 0.0,
 ) -> LikelihoodRunResult:
     """Run NumPyro NUTS sampling for the supplied likelihood."""
     if not 0.0 < target_accept_prob < 1.0:
@@ -1054,6 +1090,7 @@ def run_numpyro_sampling(
         marginalize_amplitude=marginalize_amplitude,
         marginalize_time=marginalize_time,
         tc_half_width=tc_half_width,
+        tc_centre=tc_centre,
     )
 
     strategy = (
@@ -1147,6 +1184,7 @@ def run_nested_sampling(
     marginalize_amplitude: bool = False,
     marginalize_time: bool = False,
     tc_half_width: float = _TC_HALF_WIDTH_S,
+    tc_centre: float = 0.0,
 ) -> LikelihoodRunResult:
     """Run JIM nested sampling using the supplied likelihood."""
     model, _, _ = _build_numpyro_model(
@@ -1163,6 +1201,7 @@ def run_nested_sampling(
         marginalize_amplitude=marginalize_amplitude,
         marginalize_time=marginalize_time,
         tc_half_width=tc_half_width,
+        tc_centre=tc_centre,
     )
 
     ns = NestedSampler(

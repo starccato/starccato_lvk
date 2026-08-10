@@ -35,7 +35,7 @@ from typing import Iterable, Sequence
 
 import numpy as np
 
-from starccato_lvk.analysis import run_bcr_posteriors
+from starccato_lvk.analysis import jim_likelihood, run_bcr_posteriors
 from starccato_lvk.analysis.model_registry import model_label, resolve_model
 from starccato_lvk.analysis.multidet_data_prep import (
     prepare_multi_detector_data,
@@ -526,6 +526,11 @@ def analyse_manifest(
         "noise_scale_marginal": bool(nsm),
         "amplitude_marginal": True,
         "time_marginal": bool(time_marginal),
+        # Which log_amp quadrature produced these evidences. Recorded because
+        # the two meshes agree only to within the lnZ estimator's own MC error
+        # (0.1-0.2 nats), so a run cannot be told apart from its provenance
+        # otherwise.
+        "amplitude_quadrature": str(jim_likelihood._AMP_QUAD_MODE),
         "signal_model": str(signal_model),
         "glitch_model": str(glitch_model),
         "nested_fallback_num_live_points": 300,
