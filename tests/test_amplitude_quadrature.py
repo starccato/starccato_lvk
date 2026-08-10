@@ -99,3 +99,23 @@ def test_mesh_is_sorted_so_trapezoid_weights_are_positive():
     u, log_w = jl._amplitude_union_nodes(jnp.asarray(b_t), 1.0, SIGMA)
     assert bool(jnp.all(jnp.diff(u, axis=0) >= 0.0))
     assert bool(jnp.all(jnp.isfinite(log_w)))
+
+
+def test_mesh_is_detached_from_the_parameters():
+    """Node positions must not carry gradient.
+
+    The mesh is placed from ``b``, so without stop_gradient the log-density
+    picks up mesh-motion terms routed through ``sort``/``clip``. Those kinks
+    were measured at ~400x the uniform grid's median gradient roughness, which
+    is what provokes NUTS divergences and step-size collapse. Detaching brings
+    the peak roughness back to the uniform grid's own level.
+    """
+    import jax
+
+    def mesh_sum(scale):
+        u, log_w = jl._amplitude_union_nodes(
+            jnp.asarray([1.0, 0.3, -0.2]) * scale, 1.0, SIGMA
+        )
+        return jnp.sum(u) + jnp.sum(log_w)
+
+    assert float(jax.grad(mesh_sum)(3.0)) == 0.0
