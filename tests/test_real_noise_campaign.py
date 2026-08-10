@@ -244,7 +244,7 @@ def test_analysis_failure_is_recorded_and_propagated(tmp_path, monkeypatch):
     }
     manifest["manifest_fingerprint"] = campaign._json_fingerprint(manifest)
     provenance = {"packages": {}, "models": {}}
-    monkeypatch.setattr(campaign, "_runtime_provenance", lambda: provenance)
+    monkeypatch.setattr(campaign, "_runtime_provenance", lambda models=(): provenance)
 
     def fail_analysis(**_kwargs):
         raise ValueError("deliberate test failure")

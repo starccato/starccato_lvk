@@ -301,6 +301,7 @@ def _nested_evidence(
     marginalize_amplitude: bool = False,
     marginalize_time: bool = False,
     tc_half_width: float = _TC_HALF_WIDTH_S,
+    tc_centre: float = 0.0,
 ) -> EvidenceResult:
     """Run nested sampling purely to obtain a fallback log-evidence."""
     run = run_nested_sampling(
@@ -320,6 +321,7 @@ def _nested_evidence(
         marginalize_amplitude=marginalize_amplitude,
         marginalize_time=marginalize_time,
         tc_half_width=tc_half_width,
+        tc_centre=tc_centre,
     )
     if not np.isfinite(run.logZ):
         return EvidenceResult.failed(
@@ -1022,6 +1024,7 @@ def run_bcr_posteriors(
     amplitude_marginal: bool = True,
     time_marginal: bool = False,
     tc_half_width: float = _TC_HALF_WIDTH_S,
+    tc_centre_detector: Optional[str] = None,
     signal_map_seed_per_detector: bool = True,
     suspect_signal_margin: Optional[float] = 20.0,
     dq_max_mean_whitened_power: float = 10.0,
@@ -1073,6 +1076,47 @@ def run_bcr_posteriors(
         extrinsics.update(extrinsic_params)
     extrinsics.setdefault("gmst", prepared.gmst)
     extrinsics.setdefault("trigger_time", prepared.trigger_time)
+
+    # The coherent signal reaches detector i at t_c + dt_i(sky), because its
+    # response goes through fd_response (see GroundBased2G.fd_response),
+    # which adds the geometric delay_from_geocenter on top of t_c. The glitch
+    # bypasses fd_response entirely (_clone_no_response_detector) and so sits
+    # exactly at t_c with no delay -- it IS the trigger, by construction. At
+    # t_c=0 the two hypotheses therefore predict the transient at different
+    # instants, which is the asymmetry marginalize_time exists to remove.
+    #
+    # With the sky held fixed (as this campaign does -- extrinsic_params
+    # carries ra/dec/psi), dt_i is a known constant, not something to search
+    # for. tc_centre_detector names which detector's dt to cancel: the one
+    # where the candidate's trigger time was actually measured (glitch_det in
+    # the manifest), because "the signal arrives when the trigger fired" is
+    # only a meaningful statement at that detector. Centring there at
+    # tc_centre = -dt_host makes t_c=0 (now off-centre by dt_host) put the
+    # signal's implied arrival at that detector exactly on the trigger --
+    # matching where the glitch hypothesis already sits, without narrowing
+    # what either hypothesis can reach; only the SEARCH is narrower.
+    #
+    # Every other detector's arrival still follows self-consistently through
+    # its own fd_response delay once t_c is fixed at the shared coherent
+    # geocentre offset -- one tc_centre suffices network-wide.
+    tc_centre_signal = 0.0
+    if time_marginal and tc_centre_detector is not None:
+        host = tc_centre_detector.upper()
+        host_det = next(
+            (det for det in prepared.detectors if det.name == host), None
+        )
+        if host_det is None:
+            raise ValueError(
+                f"tc_centre_detector={host!r} is not among the prepared "
+                f"detectors {[d.name for d in prepared.detectors]}."
+            )
+        dt_host = float(
+            host_det.delay_from_geocenter(
+                extrinsics["ra"], extrinsics["dec"], extrinsics["gmst"]
+            )
+        )
+        tc_centre_signal = -dt_host
+    signal_nsm_kwargs = {**nsm_kwargs, "tc_centre": tc_centre_signal}
 
     lnz_method = lnz_method.lower()
     if lnz_method not in {"morph", "nested"}:
@@ -1152,7 +1196,7 @@ def run_bcr_posteriors(
             log_amp_sigma=log_amp_sigma_signal,
             num_starts=max(8, map_num_starts // 4),
             maxiter=map_maxiter,
-            nsm_kwargs=nsm_kwargs,
+            nsm_kwargs=signal_nsm_kwargs,
         )
     if use_nested:
         signal_result = run_nested_sampling(
@@ -1165,7 +1209,7 @@ def run_bcr_posteriors(
             num_live_points=nested_num_live_points,
             max_samples=nested_max_samples,
             num_posterior_samples=nested_num_posterior_samples or num_samples,
-            **nsm_kwargs,
+            **signal_nsm_kwargs,
         )
     else:
         signal_init_strategy = None
@@ -1188,7 +1232,7 @@ def run_bcr_posteriors(
                 refine_scale=0.15,
                 basin_radius=0.35,
                 initial_values=signal_map_seeds,
-                **nsm_kwargs,
+                **signal_nsm_kwargs,
             )
             _report_map_initialization("signal", signal_map_result)
             (
@@ -1224,7 +1268,7 @@ def run_bcr_posteriors(
             chain_method=signal_chain_method,
             init_strategy=signal_init_strategy,
             init_params=signal_init_params,
-            **nsm_kwargs,
+            **signal_nsm_kwargs,
         )
         if amplitude_marginal:
             # keep log_amp (and t_c when the time is marginalized too) for
@@ -1243,6 +1287,7 @@ def run_bcr_posteriors(
                     jax.random.fold_in(signal_rng, 999),
                     log_amp_sigma=log_amp_sigma_signal,
                     tc_half_width=tc_half_width,
+                    tc_centre=tc_centre_signal,
                     noise_scale_marginal=noise_scale_marginal,
                     nsm_a=nsm_a,
                     nsm_b=nsm_b,
@@ -1325,7 +1370,7 @@ def run_bcr_posteriors(
             latent_sigma_signal,
             log_amp_sigma_signal,
             extrinsics,
-            **nsm_kwargs,
+            **signal_nsm_kwargs,
         )
         signal_fallback = lambda: _nested_evidence(
             signal_likelihood,
@@ -1337,7 +1382,7 @@ def run_bcr_posteriors(
             num_live_points=nested_num_live_points,
             max_samples=nested_max_samples,
             num_posterior_samples=nested_num_posterior_samples or num_samples,
-            **nsm_kwargs,
+            **signal_nsm_kwargs,
         )
         if signal_conv_failure:
             # unmixed or diverging chains: morphZ on those samples would be

@@ -957,6 +957,7 @@ def draw_conditional_time_and_log_amp(
     *,
     log_amp_sigma: float = 5.0,
     tc_half_width: float = _TC_HALF_WIDTH_S,
+    tc_centre: float = 0.0,
     noise_scale_marginal: bool = False,
     nsm_a: float = 100.0,
     nsm_b: float | None = None,

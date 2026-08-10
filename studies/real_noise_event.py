@@ -503,6 +503,8 @@ def analyse_manifest(
     time_marginal=False,
     signal_model="ccsne",
     glitch_model="blip",
+    tc_half_width=None,
+    tc_centre_on_trigger=True,
 ) -> None:
     detectors = manifest["detectors"]
     flow, fmax = manifest["band"]
@@ -533,6 +535,14 @@ def analyse_manifest(
         "amplitude_quadrature": str(jim_likelihood._AMP_QUAD_MODE),
         "signal_model": str(signal_model),
         "glitch_model": str(glitch_model),
+        "tc_half_width": float(
+            tc_half_width
+            if tc_half_width is not None
+            else jim_likelihood._TC_HALF_WIDTH_S
+        ),
+        "tc_centre_detector": (
+            manifest["glitch_det"] if tc_centre_on_trigger else None
+        ),
         "nested_fallback_num_live_points": 300,
         "nested_fallback_max_samples": 6000,
         "flow": float(flow),
@@ -595,6 +605,14 @@ def analyse_manifest(
                 lnz_method="morph",
                 noise_scale_marginal=nsm,
                 time_marginal=time_marginal,
+                tc_half_width=(
+                    tc_half_width
+                    if tc_half_width is not None
+                    else jim_likelihood._TC_HALF_WIDTH_S
+                ),
+                tc_centre_detector=(
+                    manifest["glitch_det"] if tc_centre_on_trigger else None
+                ),
                 nested_num_live_points=300,
                 nested_max_samples=6000,
             )
@@ -778,6 +796,30 @@ def main() -> None:
              "the trigger, so a trigger-centred glitch can be rejected because "
              "the signal template cannot reach it rather than because it is the "
              "wrong shape.",
+    )
+    p.add_argument(
+        "--tc-half-width",
+        type=float,
+        default=None,
+        help="Half-width in seconds of the marginalised transient-time window "
+             "(only used with --time-marginal). Default (unset) reproduces the "
+             "historical +-25 ms, sized to cover the full geocentre-delay span "
+             "for ANY sky. With --tc-centre-on-trigger (on by default) the "
+             "window only has to absorb the trigger's own timing error, which "
+             "is much smaller: measured on 49 real O3b blips with in-band "
+             "peak/floor>=10, |peak-trigger| is 0.24 ms median, 0.59 ms at "
+             "p90, 12.1 ms at p99. A few ms (e.g. 0.01) is physical; 0.025 is "
+             "~100x that and buys nothing once the window is centred.",
+    )
+    p.add_argument(
+        "--no-tc-centre-on-trigger",
+        dest="tc_centre_on_trigger",
+        action="store_false",
+        help="Disable centring the signal hypothesis's time window on the "
+             "trigger-hosting detector's known geocentre delay (computed from "
+             "the manifest's fixed sky). Centring is what lets --tc-half-width "
+             "be narrowed safely; without it the window must stay wide enough "
+             "to reach the delay by chance. On by default.",
     )
     p.add_argument(
         "--require-clean-noise",
@@ -998,6 +1040,8 @@ def main() -> None:
             time_marginal=args.time_marginal,
             signal_model=args.signal_model,
             glitch_model=args.glitch_model,
+            tc_half_width=args.tc_half_width,
+            tc_centre_on_trigger=args.tc_centre_on_trigger,
         )
         # newSNR/chi^2 baseline: seconds per class, no sampling. Runs on every
         # prepared class (skips existing rows), so the last class task to
