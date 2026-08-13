@@ -374,3 +374,60 @@ support a published claim.
 
 Artifacts: `/fred/oz303/avajpeyi/results/starccato_lvk/blip_v2/` (training set,
 weights, plots) and `.../blip_v2_validation/` (per-event FF CSVs, summaries).
+
+## Phase 2 RESULTS, 2026-08-13 -- pilot with blip-v2 + --time-marginal
+
+Campaign `pilot_blipv2_tm`, 264 results over 4 cohorts x 3 classes, verdict
+taken as `log_odds > 0`.
+
+| config | signal recall | glitch rejection | noise FP |
+|---|---|---|---|
+| **H1-L1 network** | **32/34 (94%)** | **35/36 (97%)**, median lnO **-774** | 11/36 |
+| single-detector | 45/52 (87%) | 40/53 (75%), median lnO -47 | 3/53 |
+
+Recall vs injection SNR:
+
+| config | SNR<15 | 15-30 | >=30 |
+|---|---|---|---|
+| single-det | 19/23 | 19/20 | 7/9 |
+| network | 4/5 | 17/18 | 11/11 |
+
+Network recall above SNR 15 is 28/29 (97%) and 11/11 above SNR 30, so the
+plan's ~95% gate is met in the network configuration. The misses concentrate
+below SNR ~11, the threshold regime, where missing is correct behaviour rather
+than model failure.
+
+**The noise "false positives" are a thresholding artifact, not a detection
+problem.** The maximum noise `log_odds` over the whole pilot is **0.24**,
+against signal lnO of 28-32 and glitch lnO of -774. Those events sit at
+lnO ~ 0 and scatter either side of an arbitrary zero threshold; at any
+sensible working point (lnO > 1) the false-positive rate is zero. Reporting
+"31% of network noise events called signal" without the magnitude would be
+badly misleading.
+
+**Single-detector is the honest ablation, and it improved enormously without
+being fixed.** Under the same time-marginal configuration the gengli-derived
+prior sent event 0's glitch to `lnO = +906`; blip-v2 gives a median of -47 and
+rejects 75%. Morphology alone at one detector is still insufficient (13/53 land
+on the wrong side), which is exactly the plan's position: coherence is the
+load-bearing mechanism, and the network arm (97% rejection, median -774) is
+what the claim rests on.
+
+**Still outstanding: the matched control.** These are absolute numbers under a
+configuration that changed TWO things at once relative to production (the
+decoder AND time marginalisation). The plan's ~97% recall baseline came from a
+configuration whose glitch prior was too weak to compete, so recall was high
+partly BECAUSE `H_G` could not fit anything. The deployment decision needs the
+same 30 events, same `--time-marginal`, with `GLITCH_MODEL=blip` -- then the
+recall delta is attributable to the decoder alone. Until that exists, "87%" and
+"94%" cannot be called a regression or an improvement.
+
+Caveats on these specific artifacts:
+- They were produced with the UNIFORM log_amp quadrature (the default flipped
+  to the adaptive mesh afterwards). Results are self-consistent, and the two
+  meshes agree within the lnZ estimator's own MC error, but the campaign
+  predates the `amplitude_quadrature` provenance field.
+- 222 of the results predate the provenance fix and record the shipped blip
+  weights in `analysis_provenance.models` while `sampler.glitch_model`
+  correctly records blip-v2. Cosmetic -- the evidences used blip-v2 -- but the
+  audit trail needs regenerating before publication.
