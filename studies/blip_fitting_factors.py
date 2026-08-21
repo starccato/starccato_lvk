@@ -71,9 +71,17 @@ def _whitened_target(bundle: Path, detector: str):
     return whiten, target, n
 
 
-def _fitting_factor(model_name: str, whiten, target, n: int, seed: int) -> float:
-    """max over latent AND a time-shift grid of the whitened match."""
-    decoder = get_model(model_name)
+def _fitting_factor(model_name, whiten, target, n: int, seed: int) -> float:
+    """max over latent AND a time-shift grid of the whitened match.
+
+    `model_name` is either a registered name ("ccsne"/"blip") or an already
+    constructed decoder object, so a locally trained model that `get_model`
+    knows nothing about -- e.g. blip-v2 loaded via
+    `StarccatoVAE(model_dir=<outdir>)` -- can be scored by exactly the same
+    code path as the production decoders. Anything non-str is assumed to be a
+    decoder already.
+    """
+    decoder = get_model(model_name) if isinstance(model_name, str) else model_name
     pad = (n - WAVEFORM_N) // 2
     max_shift = int(TIME_SHIFT_MS * 1e-3 * SAMPLE_RATE)
 

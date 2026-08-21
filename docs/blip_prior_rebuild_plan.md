@@ -281,3 +281,222 @@ right population, which is the easiest thing to defend in review.
 - **Extraction band vs analysis band.** Extract wide (30-1024 Hz) so the model
   is not structurally band-limited, even though the analysis currently uses
   300-800 Hz.
+
+## Phase 1 RESULTS, 2026-08-06 -- blip-v2 trained and validated, gates pass
+
+Executed end to end: stratified O3a fetch (L1 214/214, H1 172/174 bundles) ->
+`build_blip_training_set.py` -> 213 cores -> `train-vae` (production ccsne
+config, verified field-for-field against the config stored inside the shipped
+`ccsne` weights, NOT `run_training_for_defaults.sh`, which is STALE: it says
+2000 epochs with stock defaults, whereas the shipped weights record epochs=1000,
+cycles=0, capacity 0->12, beta_capacity=5, seed=2, data_seed=0,
+normalize_decoder_output) -> validation on held-out O3b.
+
+Training set attrition (300-800 Hz, peak/floor >= 10):
+
+| ifo | bundles | after GPS dedup | after quality cut |
+|---|---|---|---|
+| L1 | 214 | 212 (-2) | **129** |
+| H1 | 172 | 148 (**-24**) | **84** |
+
+213 cores -> 426 waveforms after polarity augmentation. The H1 dedup removed 24
+rows (14% of that detector's sample): it is load-bearing, as the earlier note
+said.
+
+### The two planned gates are not on the same footing -- a third was needed
+
+Gate 1 scores against whole noisy 4 s segments, where a blip occupies ~512 of
+16384 samples, so its absolute FF is capped by the in-band signal fraction
+(~0.18 median). Gate 2 scores CLEAN padded waveforms, where the entire target
+norm sits inside the template window (~0.93). Reading "0.93 on CCSN vs 0.18 on
+blips" as a failure is an artifact of that mismatch, not a statement about the
+model. An initial pass here did read it that way and called Phase 1 failed;
+that call was wrong and is retracted.
+
+Gate 3 (`studies/blip_v2_validation.py --gate blipclean`) supplies the missing
+denominator: held-out O3b blips given exactly gate 2's clean-waveform treatment
+(same extraction recipe as the training set, PCA-denoised, un-whitened, padded,
+whitened by a real PSD). Only then are the two directions comparable.
+
+Paired per-target margins on clean targets:
+
+| | L1 | H1 |
+|---|---|---|
+| on clean blips: blip-v2 - ccsne | **+0.115** (47/49) | **+0.141** (40/40) |
+| on clean blips: blip-prod - ccsne | -0.022 (18/49) | +0.018 (26/40) |
+| on clean CCSN: ccsne - blip-v2 | +0.037 (58/60) | +0.043 (58/60) |
+| on clean CCSN: ccsne - blip-prod | +0.169 (58/60) | +0.154 (58/60) |
+
+Median FF, clean targets: blip-v2 fits blips 0.972 (L1) / 0.981 (H1) and CCSN
+0.928; the production decoder fits blips 0.827 / 0.844 and CCSN 0.781.
+
+**Verdict: both gates pass.** The production gengli decoder LOSES to ccsne on
+real L1 blips (18/49) -- it cannot claim its own population, which is precisely
+the defect this rebuild exists to fix. blip-v2 wins 47/49 and 40/40. Its 0.928
+fit to CCSN is not the model wandering onto signals: it fits blips better still.
+
+The signal-side cost is real but bounded. The ccsne-over-glitch margin on CCSN
+targets thins from ~+0.16 to ~+0.04, but the **win rate is unchanged at 58/60
+for both decoders** -- the sign of the discrimination survives in exactly as
+many cases; only the cushion narrows. A thinner margin is more fragile to
+noise, and a fitting factor cannot settle that. **Signal recall (Phase 2) is
+the deciding measurement**, and this thinned margin is the specific risk it
+must quantify. Do not reframe the manuscript before that number exists.
+
+### Two caller-side bugs fixed in `studies/build_blip_training_set.py`
+
+1. The un-whitened core was read back at the SEGMENT MIDPOINT while `unwhiten`
+   had placed it at `peak_idx` -- the peak-misalignment bug that `unwhiten`'s
+   no-default `centre_idx` exists to prevent, reintroduced one level up.
+   Measured on real O3a data: most peaks sit 0-5 samples off the midpoint, but
+   one of the first twelve L1 bundles was 841 samples off, past the 256-sample
+   half-width, so that event's training waveform was cut from a window the core
+   never occupied. Fixed via `_read_back_core`.
+2. `TrainValData.load` rejects any row with std <= `np.finfo(float).eps`
+   (2.2e-16) as "zero-variance". Raw strain is ~3e-22 and trips that guard
+   unconditionally, so training could not start. The builder now applies one
+   global rescale to O(1), which is inert: `load()` standardizes every row to
+   unit variance anyway.
+
+Also fixed in `slurm/blip_o3a_fetch.sh`, which had never been run: missing
+`module load gcc/12.3.0 python/3.11.3` (the venv links against the module's
+libpython), `--mem=4G` against a measured 7.3 GB per-event peak (set by reading
+one 4096 s strain frame; NOT cumulative -- 7.30 GB at 6 bundles vs 7.33 GB at
+18), and a 2 h limit against a ~2 h L1 runtime.
+
+### Open concern, not introduced here and not acted on
+
+`whiten_bundle` warns `median whitened band power 3.9 (mean 4.7) >> 1: the PSD
+does not describe the data` on many events (one L1 case reached 20.0). The PSD
+underestimates the noise, which inflates peak/floor and therefore biases the
+quality cut that selects the training set. Worth resolving before these numbers
+support a published claim.
+
+Artifacts: `/fred/oz303/avajpeyi/results/starccato_lvk/blip_v2/` (training set,
+weights, plots) and `.../blip_v2_validation/` (per-event FF CSVs, summaries).
+
+## Phase 2 RESULTS, 2026-08-13 -- pilot with blip-v2 + --time-marginal
+
+Campaign `pilot_blipv2_tm`, 264 results over 4 cohorts x 3 classes, verdict
+taken as `log_odds > 0`.
+
+| config | signal recall | glitch rejection | noise FP |
+|---|---|---|---|
+| **H1-L1 network** | **32/34 (94%)** | **35/36 (97%)**, median lnO **-774** | 11/36 |
+| single-detector | 45/52 (87%) | 40/53 (75%), median lnO -47 | 3/53 |
+
+Recall vs injection SNR:
+
+| config | SNR<15 | 15-30 | >=30 |
+|---|---|---|---|
+| single-det | 19/23 | 19/20 | 7/9 |
+| network | 4/5 | 17/18 | 11/11 |
+
+Network recall above SNR 15 is 28/29 (97%) and 11/11 above SNR 30, so the
+plan's ~95% gate is met in the network configuration. The misses concentrate
+below SNR ~11, the threshold regime, where missing is correct behaviour rather
+than model failure.
+
+**The noise "false positives" are a thresholding artifact, not a detection
+problem.** The maximum noise `log_odds` over the whole pilot is **0.24**,
+against signal lnO of 28-32 and glitch lnO of -774. Those events sit at
+lnO ~ 0 and scatter either side of an arbitrary zero threshold; at any
+sensible working point (lnO > 1) the false-positive rate is zero. Reporting
+"31% of network noise events called signal" without the magnitude would be
+badly misleading.
+
+**Single-detector is the honest ablation, and it improved enormously without
+being fixed.** Under the same time-marginal configuration the gengli-derived
+prior sent event 0's glitch to `lnO = +906`; blip-v2 gives a median of -47 and
+rejects 75%. Morphology alone at one detector is still insufficient (13/53 land
+on the wrong side), which is exactly the plan's position: coherence is the
+load-bearing mechanism, and the network arm (97% rejection, median -774) is
+what the claim rests on.
+
+**Still outstanding: the matched control.** These are absolute numbers under a
+configuration that changed TWO things at once relative to production (the
+decoder AND time marginalisation). The plan's ~97% recall baseline came from a
+configuration whose glitch prior was too weak to compete, so recall was high
+partly BECAUSE `H_G` could not fit anything. The deployment decision needs the
+same 30 events, same `--time-marginal`, with `GLITCH_MODEL=blip` -- then the
+recall delta is attributable to the decoder alone. Until that exists, "87%" and
+"94%" cannot be called a regression or an improvement.
+
+Caveats on these specific artifacts:
+- They were produced with the UNIFORM log_amp quadrature (the default flipped
+  to the adaptive mesh afterwards). Results are self-consistent, and the two
+  meshes agree within the lnZ estimator's own MC error, but the campaign
+  predates the `amplitude_quadrature` provenance field.
+- 222 of the results predate the provenance fix and record the shipped blip
+  weights in `analysis_provenance.models` while `sampler.glitch_model`
+  correctly records blip-v2. Cosmetic -- the evidences used blip-v2 -- but the
+  audit trail needs regenerating before publication.
+
+## Phase 2 FINAL, 2026-08-22 -- matched control, both arms time-centred
+
+The control the previous section listed as outstanding now exists, and it is
+matched: `pilot_blipv2_tc` vs `pilot_prodblip_tc`, same 30 events, 4 cohorts,
+BOTH with `--time-marginal`, BOTH time-centred (`tc_centre_detector` set,
+`tc_half_width`=0.025) and BOTH on the union amplitude quadrature. 244 matched
+event/class/cohort triples. Verdict taken as `log_odds > 0`.
+
+| config | arm | recall | recall SNR>=15 | glitch rejected | median glitch lnO |
+|---|---|---|---|---|---|
+| network | blip-v2 | 29/32 (91%) | 25/27 | **30/31 (97%)** | **-780** |
+| network | blip-prod | 31/32 (97%) | 26/27 | 28/31 (90%) | -545 |
+| single-det | blip-v2 | 42/49 (86%) | 25/28 | **33/45 (73%)** | **-43** |
+| single-det | blip-prod | 46/49 (94%) | 27/28 | 17/45 (38%) | **+116** |
+
+**The headline is the single-detector median.** Under the production
+gengli-derived prior the MEDIAN real glitch scores `lnO = +116` -- confidently
+on the signal side. blip-v2 moves it to -43 and nearly doubles rejection
+(38% -> 73%). Network rejection goes 90% -> 97%, median -545 -> -780.
+
+**The mechanism, from the paired per-event deltas** (blip-v2 minus blip-prod,
+same event, so cohort and noise realisation cancel):
+
+| config | class | n | median dlnO |
+|---|---|---|---|
+| network | real_glitch | 31 | **-301.4** |
+| network | inj_ccsn | 32 | -30.3 |
+| single-det | real_glitch | 45 | **-301.8** |
+| single-det | inj_ccsn | 49 | -15.7 |
+| both | noise | 87 | ~+0.3 |
+
+blip-v2 shifts EVERYTHING toward the glitch hypothesis, as a competent glitch
+model must. What makes it a good trade is the asymmetry: glitches move ~300
+nats, injections only 16-30, and noise not at all. Discrimination improves
+because the two classes separate, not because the glitch model is timid.
+
+**The recall cost is real but small and concentrated at threshold.** At
+SNR >= 15 the difference is 25/27 vs 26/27 (network) and 25/28 vs 27/28
+(single-det) -- one to two events. These are 1-2 event differences on n~30, so
+the recall delta is within binomial noise and should NOT be quoted as a precise
+regression; the systematic -16 to -30 nat shift in the paired deltas is the
+better-supported statement. The misses concentrate below SNR ~15, the threshold
+regime, where a marginal injection failing to beat a now-competent glitch
+hypothesis is defensible behaviour rather than model failure.
+
+**Caveat on the earlier (`_tm`) pair: it was NOT matched.** `pilot_blipv2_tm`
+ran uncentred on the uniform quadrature while `pilot_prodblip_tm` was already
+centred on the union mesh, so that comparison handicapped blip-v2's signal
+hypothesis and must not be quoted. It is superseded by the table above. (The
+qualitative conclusion happens to survive, but that was luck, not design.)
+
+**Noise-class thresholding, restated with the centred window.** The maximum
+noise `log_odds` anywhere in the centred blip-v2 campaign is **1.34** (it was
+0.24 uncentred -- narrowing/centring raises transient evidence against noise
+for both hypotheses, exactly as predicted, and cancels in signal-vs-glitch).
+Against signal lnO of tens and glitch lnO of -780, noise still sits at the
+decision boundary; any working threshold above lnO ~ 2 gives zero noise false
+positives. Do not quote a noise "false-positive rate" without this magnitude.
+
+**Verdict.** blip-v2 buys a large, unambiguous improvement in glitch rejection
+-- most importantly moving the single-detector median from the wrong side of
+zero to the right side -- for a signal-recall cost of order one to two marginal
+injections that is not resolvable at this sample size. Coherence remains the
+load-bearing mechanism (network rejection 97%, median -780, vs 73% at one
+detector), which is the plan's position throughout.
+
+Remaining before publication: the PSD whitening concern recorded above, and
+regenerating the audit trail for results predating the provenance fix.

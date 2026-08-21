@@ -64,6 +64,22 @@ MAX_MEAN_WHITENED_POWER=${MAX_MEAN_WHITENED_POWER:-10.0}
 # it reads these exact bundles to build its frames.
 KEEP_BUNDLES=${KEEP_BUNDLES:-}
 PREP_CLASSES=${PREP_CLASSES:-"noise inj_ccsn real_glitch"}
+# Decoders: a registered name, or the output directory of a locally trained
+# model (see starccato_lvk.analysis.model_registry). Defaults reproduce the
+# production campaign exactly; set GLITCH_MODEL=/path/to/out_blip_v2 to run
+# against the rebuilt blip prior. TIME_MARGINAL is opt-in (set to any
+# non-empty value) so existing campaign scripts are unaffected.
+SIGNAL_MODEL=${SIGNAL_MODEL:-ccsne}
+GLITCH_MODEL=${GLITCH_MODEL:-blip}
+TIME_MARGINAL=${TIME_MARGINAL:-}
+# Half-width in SECONDS of the marginalised t_c window. Unset reproduces the
+# historical +-25 ms, which was sized so a zero-centred grid could reach the
+# sky delay by chance. With the window centred on each hypothesis's predicted
+# arrival (the default), it only has to absorb the trigger's own timing error:
+# measured |peak - trigger| over 49 real O3b blips is 0.24 ms median, with
+# 98% inside +-3 ms. Node count scales with the width, so this is the cheapest
+# available speedup.
+TC_HALF_WIDTH=${TC_HALF_WIDTH:-}
 FLOW=${FLOW:-300}
 FMAX=${FMAX:-800}
 NUM_WARMUP=${NUM_WARMUP:-500}
@@ -112,7 +128,9 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 2
 fi
 mkdir -p slurm/logs "${OUTDIR}"
-export OMP_NUM_THREADS=1
+export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-1}
+export XLA_FLAGS="${XLA_FLAGS:-} --xla_cpu_multi_thread_eigen=true"
+export NPROC_HINT=${SLURM_CPUS_PER_TASK:-1}
 module load gcc/12.3.0 python/3.11.3
 source "${VENV}/bin/activate"
 "${VENV}/bin/python" -c \
@@ -135,7 +153,15 @@ RUNNER_ARGS=(
   --max-tree-depth "${MAX_TREE_DEPTH}"
   --map-num-starts "${MAP_NUM_STARTS}"
   --map-maxiter "${MAP_MAXITER}"
+  --signal-model "${SIGNAL_MODEL}"
+  --glitch-model "${GLITCH_MODEL}"
 )
+if [[ -n "${TIME_MARGINAL:-}" ]]; then
+  RUNNER_ARGS+=(--time-marginal)
+fi
+if [[ -n "${TC_HALF_WIDTH}" ]]; then
+  RUNNER_ARGS+=(--tc-half-width "${TC_HALF_WIDTH}")
+fi
 if [[ "${STAGE}" == "prep" || "${STAGE}" == "both" ]]; then
   read -r -a PREP_CLASS_ARRAY <<< "${PREP_CLASSES}"
   RUNNER_ARGS+=(--prep-classes "${PREP_CLASS_ARRAY[@]}")
