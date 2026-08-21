@@ -431,3 +431,72 @@ Caveats on these specific artifacts:
   weights in `analysis_provenance.models` while `sampler.glitch_model`
   correctly records blip-v2. Cosmetic -- the evidences used blip-v2 -- but the
   audit trail needs regenerating before publication.
+
+## Phase 2 FINAL, 2026-08-22 -- matched control, both arms time-centred
+
+The control the previous section listed as outstanding now exists, and it is
+matched: `pilot_blipv2_tc` vs `pilot_prodblip_tc`, same 30 events, 4 cohorts,
+BOTH with `--time-marginal`, BOTH time-centred (`tc_centre_detector` set,
+`tc_half_width`=0.025) and BOTH on the union amplitude quadrature. 244 matched
+event/class/cohort triples. Verdict taken as `log_odds > 0`.
+
+| config | arm | recall | recall SNR>=15 | glitch rejected | median glitch lnO |
+|---|---|---|---|---|---|
+| network | blip-v2 | 29/32 (91%) | 25/27 | **30/31 (97%)** | **-780** |
+| network | blip-prod | 31/32 (97%) | 26/27 | 28/31 (90%) | -545 |
+| single-det | blip-v2 | 42/49 (86%) | 25/28 | **33/45 (73%)** | **-43** |
+| single-det | blip-prod | 46/49 (94%) | 27/28 | 17/45 (38%) | **+116** |
+
+**The headline is the single-detector median.** Under the production
+gengli-derived prior the MEDIAN real glitch scores `lnO = +116` -- confidently
+on the signal side. blip-v2 moves it to -43 and nearly doubles rejection
+(38% -> 73%). Network rejection goes 90% -> 97%, median -545 -> -780.
+
+**The mechanism, from the paired per-event deltas** (blip-v2 minus blip-prod,
+same event, so cohort and noise realisation cancel):
+
+| config | class | n | median dlnO |
+|---|---|---|---|
+| network | real_glitch | 31 | **-301.4** |
+| network | inj_ccsn | 32 | -30.3 |
+| single-det | real_glitch | 45 | **-301.8** |
+| single-det | inj_ccsn | 49 | -15.7 |
+| both | noise | 87 | ~+0.3 |
+
+blip-v2 shifts EVERYTHING toward the glitch hypothesis, as a competent glitch
+model must. What makes it a good trade is the asymmetry: glitches move ~300
+nats, injections only 16-30, and noise not at all. Discrimination improves
+because the two classes separate, not because the glitch model is timid.
+
+**The recall cost is real but small and concentrated at threshold.** At
+SNR >= 15 the difference is 25/27 vs 26/27 (network) and 25/28 vs 27/28
+(single-det) -- one to two events. These are 1-2 event differences on n~30, so
+the recall delta is within binomial noise and should NOT be quoted as a precise
+regression; the systematic -16 to -30 nat shift in the paired deltas is the
+better-supported statement. The misses concentrate below SNR ~15, the threshold
+regime, where a marginal injection failing to beat a now-competent glitch
+hypothesis is defensible behaviour rather than model failure.
+
+**Caveat on the earlier (`_tm`) pair: it was NOT matched.** `pilot_blipv2_tm`
+ran uncentred on the uniform quadrature while `pilot_prodblip_tm` was already
+centred on the union mesh, so that comparison handicapped blip-v2's signal
+hypothesis and must not be quoted. It is superseded by the table above. (The
+qualitative conclusion happens to survive, but that was luck, not design.)
+
+**Noise-class thresholding, restated with the centred window.** The maximum
+noise `log_odds` anywhere in the centred blip-v2 campaign is **1.34** (it was
+0.24 uncentred -- narrowing/centring raises transient evidence against noise
+for both hypotheses, exactly as predicted, and cancels in signal-vs-glitch).
+Against signal lnO of tens and glitch lnO of -780, noise still sits at the
+decision boundary; any working threshold above lnO ~ 2 gives zero noise false
+positives. Do not quote a noise "false-positive rate" without this magnitude.
+
+**Verdict.** blip-v2 buys a large, unambiguous improvement in glitch rejection
+-- most importantly moving the single-detector median from the wrong side of
+zero to the right side -- for a signal-recall cost of order one to two marginal
+injections that is not resolvable at this sample size. Coherence remains the
+load-bearing mechanism (network rejection 97%, median -780, vs 73% at one
+detector), which is the plan's position throughout.
+
+Remaining before publication: the PSD whitening concern recorded above, and
+regenerating the audit trail for results predating the provenance fix.
