@@ -129,7 +129,13 @@ sbatch_array() {
   [[ -n ${SIGNAL_MODEL} ]] && exports+=",SIGNAL_MODEL=${SIGNAL_MODEL}"
   [[ -n ${GLITCH_MODEL} ]] && exports+=",GLITCH_MODEL=${GLITCH_MODEL}"
   [[ -n ${TIME_MARGINAL} ]] && exports+=",TIME_MARGINAL=${TIME_MARGINAL}"
-  [[ -n ${dep} ]] && dep_arg=(--dependency="${dep}")
+  # aftercorr already requires the corresponding prep task to exit 0, so a
+  # failed prep can never let its analysis run against a missing manifest.
+  # What SLURM does NOT do by default is clean those tasks up: they sit
+  # PENDING with DependencyNeverSatisfied indefinitely, which looks like a
+  # stalled campaign and occupies the per-user submit limit. Ask SLURM to
+  # remove them instead, so the queue reflects only work that can still run.
+  [[ -n ${dep} ]] && dep_arg=(--dependency="${dep}" --kill-on-invalid-dep=yes)
   # command substitution does not inherit errexit, so a failure (typically
   # QOSMaxSubmitJobPerUserLimit) must be caught explicitly here or a dependent
   # array below would submit against an empty job id.
