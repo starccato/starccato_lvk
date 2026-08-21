@@ -129,6 +129,7 @@ sbatch_array() {
   [[ -n ${SIGNAL_MODEL} ]] && exports+=",SIGNAL_MODEL=${SIGNAL_MODEL}"
   [[ -n ${GLITCH_MODEL} ]] && exports+=",GLITCH_MODEL=${GLITCH_MODEL}"
   [[ -n ${TIME_MARGINAL} ]] && exports+=",TIME_MARGINAL=${TIME_MARGINAL}"
+  [[ -n ${TC_HALF_WIDTH} ]] && exports+=",TC_HALF_WIDTH=${TC_HALF_WIDTH}"
   # aftercorr already requires the corresponding prep task to exit 0, so a
   # failed prep can never let its analysis run against a missing manifest.
   # What SLURM does NOT do by default is clean those tasks up: they sit
@@ -147,6 +148,7 @@ sbatch_array() {
   local res_arg=()
   [[ -n ${MEM} ]] && res_arg+=(--mem="${MEM}")
   [[ -n ${JOB_TIME} ]] && res_arg+=(--time="${JOB_TIME}")
+  [[ -n ${CPUS_PER_TASK} ]] && res_arg+=(--cpus-per-task="${CPUS_PER_TASK}")
   sbatch --parsable --account="${SLURM_ACCOUNT}" ${dep_arg[@]+"${dep_arg[@]}"} \
     ${res_arg[@]+"${res_arg[@]}"} \
     --array="${list}%${THROTTLE}" --export="${exports}" slurm/real_noise.sh
