@@ -52,6 +52,8 @@ KEEP_BUNDLES=${KEEP_BUNDLES:-}
 SIGNAL_MODEL=${SIGNAL_MODEL:-}
 GLITCH_MODEL=${GLITCH_MODEL:-}
 TIME_MARGINAL=${TIME_MARGINAL:-}
+TC_HALF_WIDTH=${TC_HALF_WIDTH:-}
+CPUS_PER_TASK=${CPUS_PER_TASK:-}
 # Override real_noise.sh's #SBATCH --mem / --time (directives cannot read the
 # environment, so these have to go on the sbatch command line). Needed for
 # TIME_MARGINAL runs: marginalising the transient time over +-25 ms in both
