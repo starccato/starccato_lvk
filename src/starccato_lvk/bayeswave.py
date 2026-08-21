@@ -34,6 +34,20 @@ EVENT_CLASSES = ("noise", "inj_ccsn", "inj_glitch", "real_glitch")
 BCR_ALPHA = 1.0
 BCR_BETA = 0.5
 
+# Reported thermodynamic-integration uncertainty, in nats, above which a model's
+# evidence cannot resolve the quantity being measured. Class separations in this
+# comparison are tens of nats, so an error bar larger than this leaves the SIGN
+# of the Bayes factor undetermined -- the run has not converged, whatever number
+# it printed. Observed in practice: a glitch evidence reported at +/-18564 nats
+# alongside +/-1.42 for the same event under a different seed.
+#
+# This rejects a demonstrably failed RUN. It is NOT the uncertainty cut that
+# produced the 419-event cohort, which filtered finished EVENTS out of a
+# population by their error bars; that selects on the result, this selects on
+# whether the sampler worked. Rejected runs must be counted and re-seeded, never
+# silently dropped.
+EVIDENCE_UNCERTAINTY_LIMIT = 100.0
+
 
 def aligned_signal_vs_glitch_or_noise(
     logz_signal: float,
@@ -718,6 +732,7 @@ def collect_result(
     settings: RunSettings,
     elapsed_seconds: float | None = None,
     inputs: Sequence[DetectorInput] | None = None,
+    uncertainty_limit: float = EVIDENCE_UNCERTAINTY_LIMIT,
 ) -> dict:
     """Collect evidences and SNR into one machine-readable row."""
 
@@ -802,6 +817,24 @@ def collect_result(
             "signal": signal_unc,
             "glitch": glitch_unc,
             "noise": noise_unc,
+        },
+        # Did thermodynamic integration actually converge for every model? A run
+        # that reports a usable number for two models and an absurd error bar for
+        # the third is a failed run, not a measurement, and the downstream
+        # analysis must be able to say so without re-deriving it.
+        "evidence_quality": {
+            "uncertainty_limit_nats": uncertainty_limit,
+            "per_model_converged": {
+                model: bool(unc <= uncertainty_limit)
+                for model, unc in (
+                    ("signal", signal_unc),
+                    ("glitch", glitch_unc),
+                    ("noise", noise_unc),
+                )
+            },
+            "converged": bool(
+                max(signal_unc, glitch_unc, noise_unc) <= uncertainty_limit
+            ),
         },
         # Which noise model produced these evidences. An on-source PSD
         # (psd_length == seglen) makes the evidences unreliable at the ~100-nat
@@ -903,6 +936,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="BayesWave frame rate; 2048 Hz gives a 1024 Hz Nyquist cutoff",
     )
     parser.add_argument("--checkpoint-interval-hours", type=float, default=1.0)
+    parser.add_argument(
+        "--uncertainty-limit",
+        type=float,
+        default=EVIDENCE_UNCERTAINTY_LIMIT,
+        help="Reported TI uncertainty (nats) above which a model's evidence is "
+             "recorded as non-converged. Flags the run; does not discard it.",
+    )
     parser.add_argument(
         "--free-sky",
         action="store_true",
@@ -1138,8 +1178,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings,
         elapsed_seconds=elapsed,
         inputs=inputs,
+        uncertainty_limit=args.uncertainty_limit,
     )
     _write_json(output_dir / "result.json", result)
+    quality = result["evidence_quality"]
+    if not quality["converged"]:
+        failed = [
+            f"{model} (+/-{result['evidence_uncertainty'][model]:.3g} nats)"
+            for model, ok in quality["per_model_converged"].items()
+            if not ok
+        ]
+        # Loud, but not fatal: the evidences are still archived so the failure
+        # rate can be measured. Re-seed this run rather than using its numbers.
+        print(
+            f"WARNING: thermodynamic integration did not converge for "
+            f"{', '.join(failed)}; limit is {quality['uncertainty_limit_nats']:.3g} "
+            "nats. This run's Bayes factor cannot resolve its own sign -- "
+            "re-run with a different --seed and count this as a failure.",
+            flush=True,
+        )
     print(json.dumps(result, indent=2, sort_keys=True), flush=True)
     return 0
 

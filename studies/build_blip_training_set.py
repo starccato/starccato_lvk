@@ -62,8 +62,11 @@ def collect_cores(stratified_dir: Path, ifo: str, run: str) -> list[dict]:
     catalog = load_catalog(ifo, run)
     out = []
     seen_gps: set[str] = set()
+    n_bundles = 0
     n_dropped_dup = 0
+    n_dropped_ptf = 0
     for b in sorted(stratified_dir.glob(f"e*/{ifo}/analysis_bundle_*.hdf5")):
+        n_bundles += 1
         gps_tag = b.stem.rsplit("_", 1)[-1]
         if gps_tag in seen_gps:
             n_dropped_dup += 1
@@ -74,6 +77,7 @@ def collect_cores(stratified_dir: Path, ifo: str, run: str) -> list[dict]:
         pk = locate_peak(seg, search_half_width_ms=250.0)
         ptf = peak_to_floor(seg, pk)
         if ptf < PTF_THRESHOLD:
+            n_dropped_ptf += 1
             continue
         core_wh = extract_core(seg, pk, sign_align=True)
         out.append({
@@ -81,9 +85,29 @@ def collect_cores(stratified_dir: Path, ifo: str, run: str) -> list[dict]:
             "peak_frequency": float(catalog.iloc[row].peak_frequency),
             "core_wh": core_wh, "seg": seg, "peak_idx": pk,
         })
-    if n_dropped_dup:
-        print(f"  {ifo}: dropped {n_dropped_dup} duplicate-GPS catalog rows")
+    # Full attrition chain -- Phase 1 reporting needs pre/post dedup and
+    # pre/post quality-cut counts, not just the surviving total.
+    print(f"  {ifo}: {n_bundles} bundles -> {n_bundles - n_dropped_dup} after "
+          f"GPS dedup (-{n_dropped_dup} duplicate rows) -> {len(out)} after "
+          f"peak/floor>={PTF_THRESHOLD:.0f} (-{n_dropped_ptf} below threshold)")
     return out
+
+
+def _read_back_core(unwhitened: np.ndarray, peak_idx: int) -> np.ndarray:
+    """Cut the un-whitened waveform back out around the SAME index it was put at.
+
+    `unwhiten` pads the core into the segment centred on `centre_idx=peak_idx`
+    (it takes no default precisely so a caller cannot silently assume the
+    midpoint -- see its docstring). Reading the result back out at the segment
+    midpoint instead reintroduces exactly the misalignment that requirement
+    exists to prevent, one level up: measured on the real O3a sample, peaks sit
+    0-5 samples from the midpoint for most events but 841 samples away for one
+    of the first twelve L1 bundles -- past the 256-sample half-width, so that
+    event's training waveform was cut from a window the core never occupied.
+    Even the small offsets matter: a hard line notch has a long, sinc-like
+    impulse response, and a 1-2 sample misplacement collapses the match.
+    """
+    return unwhitened[peak_idx - CORE_HALF_WIDTH: peak_idx + CORE_HALF_WIDTH]
 
 
 def make_plots(cores: list[dict], outdir: Path) -> None:
@@ -124,8 +148,7 @@ def make_plots(cores: list[dict], outdir: Path) -> None:
         raw = c["core_wh"]
         denoised = mean + (raw - mean) @ vt[:PCA_K].T @ vt[:PCA_K]
         unwh = unwhiten(denoised, c["seg"], c["peak_idx"])
-        mid = c["seg"].n // 2
-        unwh_core = unwh[mid - CORE_HALF_WIDTH: mid + CORE_HALF_WIDTH]
+        unwh_core = _read_back_core(unwh, c["peak_idx"])
 
         ax = axes[row_i, 0]
         ax.plot(t_ms, raw, color="0.5", lw=0.8, label="whitened (raw)")
@@ -193,20 +216,25 @@ def main() -> None:
     for c in cores:
         denoised = mean + (c["core_wh"] - mean) @ vt[:PCA_K].T @ vt[:PCA_K]
         unwh = unwhiten(denoised, c["seg"], c["peak_idx"])
-        mid = c["seg"].n // 2
-        wf = unwh[mid - CORE_HALF_WIDTH: mid + CORE_HALF_WIDTH]
-        # Peak-normalize before saving. Raw strain is ~1e-21 in magnitude --
-        # numerically below TrainValData.load's zero-variance safety check
-        # (np.finfo(float).eps, an ABSOLUTE threshold), which would flag every
-        # row as degenerate. TrainValData.load standardizes per-row to
-        # zero-mean/unit-variance regardless, so the absolute input scale is
-        # arbitrary; peak-normalizing just keeps it numerically well-behaved
-        # (matches the ~0.01-0.6 scale of the existing ccsne/blip datasets).
-        wf = wf / np.max(np.abs(wf))
+        wf = _read_back_core(unwh, c["peak_idx"])
         waveforms.append(wf)
         waveforms.append(-wf)  # polarity augmentation (log_amp > 0 cannot flip sign)
 
     data = np.array(waveforms)
+
+    # Rescale to O(1). These are raw strain (~3e-22), and TrainValData.load
+    # rejects any row whose std is <= np.finfo(float).eps (2.2e-16) as
+    # "zero-variance" -- a guard calibrated for normalized data, which every
+    # physically-scaled raw-strain waveform trips. A single global factor is
+    # safe: load() standardizes each row to zero mean and unit variance anyway,
+    # so overall scale is discarded downstream and this changes nothing about
+    # the trained model. Scaling globally rather than per row keeps the
+    # relative amplitudes between events intact in the stored file.
+    scale = float(np.std(data))
+    if scale <= 0:
+        raise SystemExit("training set has zero global variance -- extraction failed")
+    data = data / scale
+    print(f"rescaled by 1/{scale:.3e} to O(1) for TrainValData's variance guard")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez(args.out, data=data)
     print(f"wrote {data.shape[0]} waveforms ({data.shape[0]//2} cores x2 polarity) -> {args.out}")

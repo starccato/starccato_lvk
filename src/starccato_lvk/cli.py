@@ -131,9 +131,13 @@ def acquire_batch(num_samples, outdir):
 @click.option(
     "--model",
     "model_types",
-    type=click.Choice(MODELS),
+    type=str,
     multiple=True,
-    help="Model(s) to analyse. Defaults to all available models.",
+    help=(
+        "Model(s) to analyse: a registered name "
+        f"({'/'.join(MODELS)}) or the output directory of a locally trained "
+        "decoder (e.g. .../out_blip_v2). Defaults to all registered models."
+    ),
 )
 @click.option(
     "--sampler",
@@ -321,15 +325,25 @@ def run_command(
 )
 @click.option(
     "--signal-model",
-    type=click.Choice(MODELS),
+    type=str,
     default="ccsne",
     show_default=True,
+    help=(
+        f"Signal decoder: a registered name ({'/'.join(MODELS)}) or a trained "
+        "model directory."
+    ),
 )
 @click.option(
     "--glitch-model",
-    type=click.Choice(MODELS),
+    type=str,
     default="blip",
     show_default=True,
+    help=(
+        f"Glitch decoder: a registered name ({'/'.join(MODELS)}) or a trained "
+        "model directory, e.g. .../out_blip_v2 for the rebuilt blip prior. "
+        "Keep 'blip' in a retrained directory's name (see "
+        "analysis.model_registry.is_blip_like)."
+    ),
 )
 @click.option("--num-warmup", type=int, default=500, show_default=True)
 @click.option("--num-samples", type=int, default=1000, show_default=True)

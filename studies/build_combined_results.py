@@ -222,7 +222,19 @@ def _narrow(values: np.ndarray) -> np.ndarray:
     return values.astype(np.float32)
 
 
-def _load_dat(path: Path) -> np.ndarray | None:
+def _add_or_upgrade_physical_psd(
+    group: h5py.Group, name: str, data: np.ndarray
+) -> bool:
+    """Archive a physical PSD, repairing a float32-underflowed one in place.
+
+    Named separately from ``_add_if_absent`` because the PSD is the dataset the
+    float32 cast actually destroyed, and a caller archiving one should say so.
+    Returns True when the stored array was created or repaired.
+    """
+    return _add_if_absent(group, name, data)
+
+
+def _load_dat(path: Path, dtype=None) -> np.ndarray | None:
     """Load a BayesWave .dat table, salvaging truncated files.
 
     Runs killed mid-write (the inode quota filling up, a scancel during
@@ -231,12 +243,15 @@ def _load_dat(path: Path) -> np.ndarray | None:
     every whole row instead: 26 valid draws are worth far more than none.
 
     Parsing is always done in float64; only the stored precision is narrowed,
-    and only where that cannot underflow (see ``_narrow``).
+    and only where that cannot underflow (see ``_narrow``). Pass an explicit
+    ``dtype`` to skip that decision and pin the result -- callers that already
+    know a table is physical (a PSD) need not rely on the heuristic.
     """
     if not path.is_file():
         return None
+    cast = (lambda a: a.astype(dtype)) if dtype is not None else _narrow
     try:
-        return _narrow(np.loadtxt(path, dtype=np.float64))
+        return cast(np.loadtxt(path, dtype=np.float64))
     except ValueError:
         rows: list[list[str]] = []
         ncol: int | None = None
@@ -253,7 +268,7 @@ def _load_dat(path: Path) -> np.ndarray | None:
         if not rows:
             return None
         try:
-            return _narrow(np.asarray(rows, dtype=np.float64))
+            return cast(np.asarray(rows, dtype=np.float64))
         except ValueError:
             return None
     except Exception:
@@ -357,9 +372,14 @@ def collect_bayeswave(results_root: Path, campaign: str, cls: str, h5f: h5py.Fil
                 # waveform with, so the morphology overlay compares like with
                 # like. Archiving it here is what makes it safe to delete the
                 # post/ directories afterwards.
-                psd = _load_dat(post_signal / f"signal_median_PSD_{ifo}.dat")
+                psd = _load_dat(
+                    post_signal / f"signal_median_PSD_{ifo}.dat",
+                    dtype=np.float64,
+                )
                 if psd is not None:
-                    _add_if_absent(ev_grp, f"signal_median_psd_{ifo}", psd)
+                    _add_or_upgrade_physical_psd(
+                        ev_grp, f"signal_median_psd_{ifo}", psd
+                    )
                 # Median reconstruction: recoverable from the draws, but cheap
                 # and it is what most summary figures actually plot.
                 med = _load_dat(post_signal / f"signal_median_time_domain_waveform_{ifo}.dat")

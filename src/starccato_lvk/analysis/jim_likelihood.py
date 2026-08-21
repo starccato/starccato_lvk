@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, Mapping, Optional, Sequence
 
@@ -153,6 +154,7 @@ def find_multistart_map(
     marginalize_amplitude: bool = False,
     marginalize_time: bool = False,
     tc_half_width: float = _TC_HALF_WIDTH_S,
+    tc_centre: float = 0.0,
 ) -> MAPInitializationResult:
     """Find a local posterior mode for NUTS without nested sampling.
 
@@ -209,6 +211,7 @@ def find_multistart_map(
         marginalize_amplitude=marginalize_amplitude,
         marginalize_time=marginalize_time,
         tc_half_width=tc_half_width,
+        tc_centre=tc_centre,
     )
     logpost = build_log_density_fn(model, {})
     parameter_names = list(latent_names)
@@ -424,6 +427,102 @@ _LN2 = float(np.log(2.0))
 _AMP_GRID_POINTS = 4096
 _AMP_GRID_HALF_WIDTH_SIGMAS = 5.0
 
+# --- adaptive log_amp quadrature -------------------------------------------
+# The uniform grid above spends all 4096 nodes on the full +/-5 sigma prior
+# range, but the integrand is a peak of width ~1/rho at u* = log(b/c) sitting
+# on a plateau (the likelihood tends to 1 as A -> 0, so the low-u prior mass
+# always contributes and can never be truncated away). Two consequences,
+# both measured against a 4e6-node reference:
+#
+#   * the uniform grid UNDER-resolves the peak at high SNR -- error 1.2e-2
+#     nats at rho = 180, 0.19 at rho = 400, 2.9 at rho = 1000. Real glitch
+#     events in this campaign run at rho ~ 180, so the production setting is
+#     already paying a small quadrature bias where it matters most.
+#   * a purely peak-centred window is worse, not better: it truncates the
+#     A -> 0 plateau and errs by ~0.1 nats at low SNR and ~0.8 nats for b < 0.
+#
+# The mesh below is the union of a coarse full-range set (which always covers
+# the plateau) and a fine peak-local set (which resolves the peak wherever it
+# is), integrated with composite-trapezoid weights on the merged, non-uniform
+# mesh -- so there is no regime switch to get wrong. Measured worst-case error
+# 2.2e-4 nats over rho in [0.1, 2000] and b < 0, with 256 nodes instead of
+# 4096. That 16x is the dominant inner-loop cost when time marginalization is
+# on, because the amplitude and time grids enter as an outer product.
+_AMP_COARSE_NODES = 128
+_AMP_LOCAL_NODES = 128
+_AMP_LOCAL_HALF_WIDTHS = 10.0
+# "uniform" reproduces the historical path exactly; "union" is the adaptive
+# mesh, and is the default because it is both cheaper and more accurate.
+#
+# A/B on one real H1 event (all three classes, identical strain, time
+# marginalization on) gave, against the uniform path:
+#
+#   class        rho     dlnZ_signal   dlnZ_glitch   |d|/sigma   speedup
+#   noise        0.0        -0.0016       +0.0015       0.27      3.44x
+#   inj_ccsn    20.6        -0.0202       -0.2852       1.04      2.32x
+#   real_glitch 172.3       -0.0969       -0.1075       0.47      1.88x
+#
+# i.e. every difference sits inside the evidence estimator's own Monte Carlo
+# error, which is 0.1-0.2 nats here -- an end-to-end "agrees to 1e-3 nats" test
+# is not constructible, because re-running NUTS cannot reproduce itself to that
+# precision. The tight statement lives in tests/test_amplitude_quadrature.py,
+# which pins the quadrature itself at 2.2e-4 nats against a brute-force
+# reference. Set STARCCATO_AMP_QUAD=uniform to reproduce pre-2026-08 runs.
+_AMP_QUAD_MODE = os.environ.get("STARCCATO_AMP_QUAD", "union")
+
+
+def _amplitude_union_nodes(b_t, c, log_amp_sigma: float):
+    """``(u, log_w)`` of shape ``(n_nodes, n_t)`` for the log_amp integral.
+
+    ``b_t`` carries one matched-filter coefficient per time node, so the peak
+    location ``u* = log(b/c)`` and its width move with ``t`` and the local mesh
+    has to follow them -- hence a per-time-node mesh rather than a shared one.
+
+    Nodes are concatenated and sorted rather than de-duplicated: ``jnp.unique``
+    has a data-dependent output shape and cannot be jitted, and a duplicated
+    node contributes a zero-width trapezoid interval, which is harmless.
+    """
+    full_lo = -_AMP_GRID_HALF_WIDTH_SIGMAS * log_amp_sigma
+    full_hi = _AMP_GRID_HALF_WIDTH_SIGMAS * log_amp_sigma
+    n_t = b_t.shape[0]
+
+    coarse = jnp.broadcast_to(
+        jnp.linspace(full_lo, full_hi, _AMP_COARSE_NODES)[:, None],
+        (_AMP_COARSE_NODES, n_t),
+    )
+
+    snr2 = jnp.maximum(b_t**2 / c, 1e-30)
+    # b <= 0 has no positive-amplitude peak (the likelihood is maximal as
+    # A -> 0), so anchor the local set at the bottom of the range instead of
+    # taking the log of a non-positive number.
+    u_star = jnp.where(
+        b_t > 0.0, jnp.log(jnp.maximum(b_t, 1e-300) / c), full_lo
+    )
+    width = 1.0 / jnp.sqrt(snr2 + 1.0 / log_amp_sigma**2)
+    lo = jnp.clip(u_star - _AMP_LOCAL_HALF_WIDTHS * width, full_lo, full_hi)
+    hi = jnp.clip(u_star + _AMP_LOCAL_HALF_WIDTHS * width, full_lo, full_hi)
+    frac = jnp.linspace(0.0, 1.0, _AMP_LOCAL_NODES)[:, None]
+    local = lo[None, :] + frac * (hi - lo)[None, :]
+
+    u = jnp.sort(jnp.concatenate([coarse, local], axis=0), axis=0)
+    interior = 0.5 * (u[2:, :] - u[:-2, :])
+    first = 0.5 * (u[1:2, :] - u[0:1, :])
+    last = 0.5 * (u[-1:, :] - u[-2:-1, :])
+    weights = jnp.concatenate([first, interior, last], axis=0)
+    log_w = jnp.log(jnp.maximum(weights, 1e-300))
+
+    # Detach the mesh from the parameters. The node positions depend on b, so
+    # without this the gradient picks up mesh-motion terms routed through sort
+    # and clip, whose kinks make the log-density measurably rougher -- measured
+    # at ~400x the uniform grid's median gradient roughness, which is precisely
+    # what provokes NUTS divergences and shrinks the step size (paying back the
+    # speedup, or worse, biasing the chain). Holding the mesh fixed gives the
+    # derivative of the integral at fixed nodes; the omitted mesh-motion term
+    # vanishes for an accurate quadrature, since the value of a converged
+    # integral does not depend on where its nodes sit. The estimator then has
+    # the same smooth structure as the fixed uniform grid it replaces.
+    return jax.lax.stop_gradient(u), jax.lax.stop_gradient(log_w)
+
 
 def _amplitude_grid(log_amp_sigma: float):
     """Return (u nodes, log-prior at nodes, log du) for the log_amp marginal."""
@@ -451,12 +550,29 @@ def _amplitude_quadratic(likelihood, params):
     return b, c
 
 
-def _time_grid(likelihood, tc_half_width: float):
-    """Static FFT time grid for the t_c marginal.
+def _time_grid(likelihood, tc_half_width: float, tc_centre: float = 0.0):
+    """Static FFT time grid for the t_c marginal, centred on ``tc_centre``.
 
     Returns the in-window sample indices (a concrete NumPy array, so the gather
     stays jit-friendly), the FFT length, the frequency spacing, and the
     corresponding t_c values.
+
+    ``tc_centre`` exists because the two hypotheses predict the transient at
+    DIFFERENT times, by a known amount. The glitch is detector-local and sits
+    at the trigger (centre 0). The coherent signal reaches the detector at
+    ``t_c + dt_i``, so to put it on the same trigger its geocentre time must be
+    ``-dt_i`` -- and with the sky held fixed (as the campaign does; the
+    manifest carries ra/dec/psi) ``dt_i`` is a constant that can be COMPUTED
+    rather than searched over. Centring each hypothesis on its own predicted
+    arrival is what removes the timing asymmetry; the +-25 ms window was only
+    ever wide enough to let a zero-centred grid reach ``-dt_i`` for any sky
+    (|dt| <= ~21 ms), which is a very expensive way to apply a known offset.
+
+    With the centring done, the window only has to absorb the trigger's own
+    timing error. Measured on 49 real O3b blips with in-band peak/floor >= 10:
+    |peak - trigger| is 0.24 ms median, 0.59 ms at p90, and 94% / 98% fall
+    within +-2 / +-3 ms. So a few ms of freedom is physical; 25 ms is ~100x the
+    measured uncertainty and buys nothing but grid points.
     """
     freqs = likelihood.detectors[0].sliced_frequencies
     n_freq = int(freqs.shape[0])
@@ -465,11 +581,11 @@ def _time_grid(likelihood, tc_half_width: float):
     dt = 1.0 / (n_time * df)
     index = np.arange(n_time)
     t = np.where(index < n_time // 2, index, index - n_time) * dt
-    keep = np.flatnonzero(np.abs(t) <= float(tc_half_width))
+    keep = np.flatnonzero(np.abs(t - float(tc_centre)) <= float(tc_half_width))
     if keep.size == 0:
         raise ValueError(
-            f"tc_half_width={tc_half_width} s spans no FFT sample "
-            f"(spacing {dt * 1e3:.3f} ms)."
+            f"tc_half_width={tc_half_width} s about tc_centre={tc_centre} s "
+            f"spans no FFT sample (spacing {dt * 1e3:.3f} ms)."
         )
     return keep, n_time, df, t[keep]
 
@@ -525,6 +641,7 @@ def _build_numpyro_model(
     marginalize_amplitude: bool = False,
     marginalize_time: bool = False,
     tc_half_width: float = _TC_HALF_WIDTH_S,
+    tc_centre: float = 0.0,
 ):
     """Build the NumPyro model for the signal/glitch posterior.
 
@@ -612,7 +729,7 @@ def _build_numpyro_model(
                 "marginalize_time and sample_sky both control t_c; enable only one."
             )
         tc_keep, tc_n_time, tc_df, tc_values = _time_grid(
-            likelihood, tc_half_width
+            likelihood, tc_half_width, tc_centre
         )
         # Uniform prior over the in-window grid nodes: the 1/n_t weight is the
         # Occam factor for the time freedom, and it is identical in both
@@ -655,9 +772,30 @@ def _build_numpyro_model(
                 likelihood, params, tc_keep, tc_n_time, tc_df
             )
             if marginalize_amplitude:
-                # log L(A, t) on the outer product of the two grids:
-                # (n_amp, n_t). c is time-independent, so only b carries t.
-                amp = amp_grid[:, None]
+                b_t_total = sum(b for b, _ in coefficients)
+                c_total = sum(c for _, c in coefficients)
+                if _AMP_QUAD_MODE == "union":
+                    # Per-time-node adaptive mesh. Node placement uses the
+                    # summed (b, c) even in the noise-scale-marginal case: the
+                    # per-detector nsm transform is monotone in the Gaussian
+                    # exponent, so the summed peak still locates it well, and
+                    # the coarse component covers the mesh regardless if that
+                    # estimate is off -- the accuracy comes from the mesh, not
+                    # from the centring being exact.
+                    u_nodes, u_log_w = _amplitude_union_nodes(
+                        b_t_total, c_total, log_amp_sigma
+                    )
+                    amp = jnp.exp(u_nodes)
+                    node_log_prior = dist.Normal(0.0, log_amp_sigma).log_prob(
+                        u_nodes
+                    )
+                    quad_log_weight = node_log_prior + u_log_w
+                else:
+                    # log L(A, t) on the outer product of the two grids:
+                    # (n_amp, n_t). c is time-independent, so only b carries t.
+                    amp = amp_grid[:, None]
+                    quad_log_weight = u_log_prior[:, None] + u_log_du
+
                 if nsm_time_bookkeeping is not None:
                     log_like_ut = 0.0
                     for (b_i, c_i), (dd_i, n_i) in zip(
@@ -668,18 +806,15 @@ def _build_numpyro_model(
                             dd_i - 2.0 * gauss_i, dd_i, n_i
                         )
                 else:
-                    b_t = sum(b for b, _ in coefficients)
-                    c_val = sum(c for _, c in coefficients)
-                    log_like_ut = amp * b_t[None, :] - 0.5 * amp**2 * c_val
+                    log_like_ut = (
+                        amp * b_t_total[None, :] - 0.5 * amp**2 * c_total
+                    )
                     if noise_scale_marginal:
                         log_like_ut = _nsm(
                             dd_total - 2.0 * log_like_ut, dd_total, n_total
                         )
                 log_like = (
-                    jax.scipy.special.logsumexp(
-                        log_like_ut + u_log_prior[:, None]
-                    )
-                    + u_log_du
+                    jax.scipy.special.logsumexp(log_like_ut + quad_log_weight)
                     + tc_log_weight
                 )
             else:
@@ -822,6 +957,7 @@ def draw_conditional_time_and_log_amp(
     *,
     log_amp_sigma: float = 5.0,
     tc_half_width: float = _TC_HALF_WIDTH_S,
+    tc_centre: float = 0.0,
     noise_scale_marginal: bool = False,
     nsm_a: float = 100.0,
     nsm_b: float | None = None,
@@ -840,7 +976,7 @@ def draw_conditional_time_and_log_amp(
     latent_names = list(latent_names)
     u_grid, u_log_prior, _ = _amplitude_grid(float(log_amp_sigma))
     amp_grid = jnp.exp(u_grid)
-    keep, n_time, df, t_values = _time_grid(likelihood, tc_half_width)
+    keep, n_time, df, t_values = _time_grid(likelihood, tc_half_width, tc_centre)
     n_u, n_t = u_grid.shape[0], int(keep.size)
 
     dd_total = n_total = b_val = None
@@ -925,6 +1061,7 @@ def run_numpyro_sampling(
     marginalize_amplitude: bool = False,
     marginalize_time: bool = False,
     tc_half_width: float = _TC_HALF_WIDTH_S,
+    tc_centre: float = 0.0,
 ) -> LikelihoodRunResult:
     """Run NumPyro NUTS sampling for the supplied likelihood."""
     if not 0.0 < target_accept_prob < 1.0:
@@ -954,6 +1091,7 @@ def run_numpyro_sampling(
         marginalize_amplitude=marginalize_amplitude,
         marginalize_time=marginalize_time,
         tc_half_width=tc_half_width,
+        tc_centre=tc_centre,
     )
 
     strategy = (
@@ -1047,6 +1185,7 @@ def run_nested_sampling(
     marginalize_amplitude: bool = False,
     marginalize_time: bool = False,
     tc_half_width: float = _TC_HALF_WIDTH_S,
+    tc_centre: float = 0.0,
 ) -> LikelihoodRunResult:
     """Run JIM nested sampling using the supplied likelihood."""
     model, _, _ = _build_numpyro_model(
@@ -1063,6 +1202,7 @@ def run_nested_sampling(
         marginalize_amplitude=marginalize_amplitude,
         marginalize_time=marginalize_time,
         tc_half_width=tc_half_width,
+        tc_centre=tc_centre,
     )
 
     ns = NestedSampler(

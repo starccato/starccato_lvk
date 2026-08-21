@@ -79,8 +79,11 @@ def _fitting_factor(model_name_or_decoder, whiten, target, n: int, seed: int) ->
     a custom model_dir) -- the latter is what validating a freshly trained
     candidate decoder needs, since it never gets registered under a name.
     """
-    decoder = get_model(model_name_or_decoder) if isinstance(model_name_or_decoder, str) \
+    decoder = (
+        get_model(model_name_or_decoder)
+        if isinstance(model_name_or_decoder, str)
         else model_name_or_decoder
+    )
     pad = (n - WAVEFORM_N) // 2
     max_shift = int(TIME_SHIFT_MS * 1e-3 * SAMPLE_RATE)
 

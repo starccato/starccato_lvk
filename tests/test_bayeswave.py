@@ -329,6 +329,44 @@ def test_aligned_statistic_tracks_the_dominant_denominator_model():
     assert w_noise == pytest.approx(0.5)
 
 
+def test_absurd_ti_uncertainty_is_recorded_as_non_converged(tmp_path):
+    """A +/-18564-nat glitch evidence is a failed run, not a measurement.
+
+    Observed for real: the same event under three seeds reported glitch
+    uncertainties of 1.42, 4.45 and 18564 nats. The last cannot resolve the sign
+    of a Bayes factor whose scale is tens of nats, so it must be flagged rather
+    than flowing into the comparison looking like data.
+    """
+    manifest_path = _write_manifest(tmp_path)
+    manifest = load_event_manifest(manifest_path)
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "evidence.dat").write_text(
+        "signal 606145.0 29.55\nglitch 605638.1 18564.10\nnoise 606147.4 1.48\n"
+    )
+
+    result = collect_result(
+        manifest, manifest_path, "inj_ccsn", output, RunSettings()
+    )
+    quality = result["evidence_quality"]
+    assert quality["converged"] is False
+    assert quality["per_model_converged"] == {
+        "signal": True, "glitch": False, "noise": True
+    }
+    # The evidences are still archived -- the run is flagged, not discarded, so
+    # the failure rate can be measured.
+    assert result["logZ_glitch"] == pytest.approx(605638.1)
+
+    healthy = tmp_path / "healthy"
+    healthy.mkdir()
+    (healthy / "evidence.dat").write_text(
+        "signal 606067.7 69.52\nglitch 606153.1 4.45\nnoise 606172.6 1.48\n"
+    )
+    assert collect_result(
+        manifest, manifest_path, "inj_ccsn", healthy, RunSettings()
+    )["evidence_quality"]["converged"] is True
+
+
 def test_settings_require_thread_factor():
     with pytest.raises(ValueError, match="divide chains"):
         RunSettings(chains=20, threads=3).validate()

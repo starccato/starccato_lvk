@@ -31,11 +31,12 @@ import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 import numpy as np
 
-from starccato_lvk.analysis import run_bcr_posteriors
+from starccato_lvk.analysis import jim_likelihood, run_bcr_posteriors
+from starccato_lvk.analysis.model_registry import model_label, resolve_model
 from starccato_lvk.analysis.multidet_data_prep import (
     prepare_multi_detector_data,
     whitened_band_power,
@@ -136,7 +137,12 @@ def _package_version(distribution: str) -> str | None:
 
 
 def _model_provenance(model_name: str) -> dict:
-    model = get_model(model_name)
+    # resolve_model, not get_model: a spec may be the directory of a locally
+    # trained decoder (blip-v2). Hashing get_model(name) instead would record
+    # the SHIPPED weights while the run actually used something else, making a
+    # rebuilt-prior campaign indistinguishable from a production one in its own
+    # provenance block -- the exact thing this block exists to prevent.
+    model = resolve_model(model_name)
     model_data = getattr(model, "_data", None)
     return {
         "model_name": model_name,
@@ -149,7 +155,7 @@ def _model_provenance(model_name: str) -> dict:
     }
 
 
-def _runtime_provenance() -> dict:
+def _runtime_provenance(models: Sequence[str] = ("ccsne", "blip")) -> dict:
     repo_root = Path(__file__).resolve().parents[1]
     return {
         "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -168,7 +174,7 @@ def _runtime_provenance() -> dict:
         },
         "git": {"starccato_lvk": _git_provenance(repo_root)},
         "models": {
-            name: _model_provenance(name) for name in ("ccsne", "blip")
+            model_label(spec): _model_provenance(spec) for spec in models
         },
     }
 
@@ -495,6 +501,10 @@ def analyse_manifest(
     map_maxiter=400,
     save_artifacts=False,
     time_marginal=False,
+    signal_model="ccsne",
+    glitch_model="blip",
+    tc_half_width=None,
+    tc_centre_on_trigger=True,
 ) -> None:
     detectors = manifest["detectors"]
     flow, fmax = manifest["band"]
@@ -504,7 +514,7 @@ def analyse_manifest(
     index = manifest["index"]
     failures_dir = outdir / "failures"
     failures_dir.mkdir(parents=True, exist_ok=True)
-    analysis_provenance = _runtime_provenance()
+    analysis_provenance = _runtime_provenance((signal_model, glitch_model))
     sampler_config = {
         "engine": "nuts",
         "lnz_method": "morph",
@@ -518,6 +528,21 @@ def analyse_manifest(
         "noise_scale_marginal": bool(nsm),
         "amplitude_marginal": True,
         "time_marginal": bool(time_marginal),
+        # Which log_amp quadrature produced these evidences. Recorded because
+        # the two meshes agree only to within the lnZ estimator's own MC error
+        # (0.1-0.2 nats), so a run cannot be told apart from its provenance
+        # otherwise.
+        "amplitude_quadrature": str(jim_likelihood._AMP_QUAD_MODE),
+        "signal_model": str(signal_model),
+        "glitch_model": str(glitch_model),
+        "tc_half_width": float(
+            tc_half_width
+            if tc_half_width is not None
+            else jim_likelihood._TC_HALF_WIDTH_S
+        ),
+        "tc_centre_detector": (
+            manifest["glitch_det"] if tc_centre_on_trigger else None
+        ),
         "nested_fallback_num_live_points": 300,
         "nested_fallback_max_samples": 6000,
         "flow": float(flow),
@@ -563,8 +588,8 @@ def analyse_manifest(
                 outdir=str(analysis_dir),
                 bundle_paths=manifest["bundles"][cls],
                 extrinsic_params=manifest.get("sky"),
-                signal_model="ccsne",
-                glitch_model="blip",
+                signal_model=signal_model,
+                glitch_model=glitch_model,
                 flow=flow,
                 fmax=fmax,
                 num_warmup=num_warmup,
@@ -580,6 +605,14 @@ def analyse_manifest(
                 lnz_method="morph",
                 noise_scale_marginal=nsm,
                 time_marginal=time_marginal,
+                tc_half_width=(
+                    tc_half_width
+                    if tc_half_width is not None
+                    else jim_likelihood._TC_HALF_WIDTH_S
+                ),
+                tc_centre_detector=(
+                    manifest["glitch_det"] if tc_centre_on_trigger else None
+                ),
                 nested_num_live_points=300,
                 nested_max_samples=6000,
             )
@@ -748,6 +781,12 @@ def main() -> None:
         ),
     )
     p.add_argument("--no-marginal", action="store_true")
+    # Either a registered decoder name or the output directory of a locally
+    # trained one (see starccato_lvk.analysis.model_registry). The Phase 2
+    # pilot needs this to run the rebuilt glitch prior (blip-v2) against the
+    # same events the production decoder was scored on.
+    p.add_argument("--signal-model", default="ccsne")
+    p.add_argument("--glitch-model", default="blip")
     p.add_argument(
         "--time-marginal",
         action="store_true",
@@ -757,6 +796,30 @@ def main() -> None:
              "the trigger, so a trigger-centred glitch can be rejected because "
              "the signal template cannot reach it rather than because it is the "
              "wrong shape.",
+    )
+    p.add_argument(
+        "--tc-half-width",
+        type=float,
+        default=None,
+        help="Half-width in seconds of the marginalised transient-time window "
+             "(only used with --time-marginal). Default (unset) reproduces the "
+             "historical +-25 ms, sized to cover the full geocentre-delay span "
+             "for ANY sky. With --tc-centre-on-trigger (on by default) the "
+             "window only has to absorb the trigger's own timing error, which "
+             "is much smaller: measured on 49 real O3b blips with in-band "
+             "peak/floor>=10, |peak-trigger| is 0.24 ms median, 0.59 ms at "
+             "p90, 12.1 ms at p99. A few ms (e.g. 0.01) is physical; 0.025 is "
+             "~100x that and buys nothing once the window is centred.",
+    )
+    p.add_argument(
+        "--no-tc-centre-on-trigger",
+        dest="tc_centre_on_trigger",
+        action="store_false",
+        help="Disable centring the signal hypothesis's time window on the "
+             "trigger-hosting detector's known geocentre delay (computed from "
+             "the manifest's fixed sky). Centring is what lets --tc-half-width "
+             "be narrowed safely; without it the window must stay wide enough "
+             "to reach the delay by chance. On by default.",
     )
     p.add_argument(
         "--require-clean-noise",
@@ -975,6 +1038,10 @@ def main() -> None:
             map_maxiter=args.map_maxiter,
             save_artifacts=args.save_artifacts,
             time_marginal=args.time_marginal,
+            signal_model=args.signal_model,
+            glitch_model=args.glitch_model,
+            tc_half_width=args.tc_half_width,
+            tc_centre_on_trigger=args.tc_centre_on_trigger,
         )
         # newSNR/chi^2 baseline: seconds per class, no sampling. Runs on every
         # prepared class (skips existing rows), so the last class task to

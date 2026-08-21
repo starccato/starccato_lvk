@@ -49,6 +49,19 @@ MAX_MEAN_WHITENED_POWER=${MAX_MEAN_WHITENED_POWER:-10.0}
 # Keep strain bundles after analysis (forwarded to slurm/real_noise.sh). Set
 # KEEP_BUNDLES=1 when BayesWave will run on the H1+L1 cohort afterwards.
 KEEP_BUNDLES=${KEEP_BUNDLES:-}
+SIGNAL_MODEL=${SIGNAL_MODEL:-}
+GLITCH_MODEL=${GLITCH_MODEL:-}
+TIME_MARGINAL=${TIME_MARGINAL:-}
+TC_HALF_WIDTH=${TC_HALF_WIDTH:-}
+CPUS_PER_TASK=${CPUS_PER_TASK:-}
+# Override real_noise.sh's #SBATCH --mem / --time (directives cannot read the
+# environment, so these have to go on the sbatch command line). Needed for
+# TIME_MARGINAL runs: marginalising the transient time over +-25 ms in both
+# hypotheses raises peak RSS to a measured 14.2 GiB and runtime to ~19 min for
+# a single-detector noise event, against the script's stock 8G/30min, which
+# OOM-kills every task.
+MEM=${MEM:-}
+JOB_TIME=${JOB_TIME:-}
 CLASSES=(noise inj_ccsn real_glitch)
 DATA_DIR=src/starccato_lvk/acquisition/io/data
 DEFAULT_COHORTS=("L1|L1" "H1|H1" "H1 L1|L1" "H1 L1|H1")
@@ -112,13 +125,34 @@ sbatch_array() {
   [[ -n ${SNR_REFERENCE_DET} ]] && exports+=",SNR_REFERENCE_DET=${SNR_REFERENCE_DET}"
   [[ -n ${REQUIRE_CLEAN_NOISE} ]] && exports+=",REQUIRE_CLEAN_NOISE=${REQUIRE_CLEAN_NOISE},MAX_MEAN_WHITENED_POWER=${MAX_MEAN_WHITENED_POWER}"
   [[ -n ${KEEP_BUNDLES} ]] && exports+=",KEEP_BUNDLES=${KEEP_BUNDLES}"
-  [[ -n ${dep} ]] && dep_arg=(--dependency="${dep}")
+  # Decoders and time marginalisation. Only forwarded when set, so an
+  # invocation that does not mention them submits exactly the production
+  # configuration real_noise.sh defaults to.
+  [[ -n ${SIGNAL_MODEL} ]] && exports+=",SIGNAL_MODEL=${SIGNAL_MODEL}"
+  [[ -n ${GLITCH_MODEL} ]] && exports+=",GLITCH_MODEL=${GLITCH_MODEL}"
+  [[ -n ${TIME_MARGINAL} ]] && exports+=",TIME_MARGINAL=${TIME_MARGINAL}"
+  [[ -n ${TC_HALF_WIDTH} ]] && exports+=",TC_HALF_WIDTH=${TC_HALF_WIDTH}"
+  # aftercorr already requires the corresponding prep task to exit 0, so a
+  # failed prep can never let its analysis run against a missing manifest.
+  # What SLURM does NOT do by default is clean those tasks up: they sit
+  # PENDING with DependencyNeverSatisfied indefinitely, which looks like a
+  # stalled campaign and occupies the per-user submit limit. Ask SLURM to
+  # remove them instead, so the queue reflects only work that can still run.
+  [[ -n ${dep} ]] && dep_arg=(--dependency="${dep}" --kill-on-invalid-dep=yes)
   # command substitution does not inherit errexit, so a failure (typically
   # QOSMaxSubmitJobPerUserLimit) must be caught explicitly here or a dependent
   # array below would submit against an empty job id.
   # "${dep_arg[@]+...}" (not just "${dep_arg[@]}") because referencing an
   # EMPTY array under `set -u` is an unbound-variable error on bash < 4.4.
+  # --mem/--time on the command line override the script's #SBATCH directives.
+  # time marginalisation widens the likelihood (a +-25 ms shift grid in BOTH
+  # hypotheses), which pushed analysis past the default 8G and OOM-killed it.
+  local res_arg=()
+  [[ -n ${MEM} ]] && res_arg+=(--mem="${MEM}")
+  [[ -n ${JOB_TIME} ]] && res_arg+=(--time="${JOB_TIME}")
+  [[ -n ${CPUS_PER_TASK} ]] && res_arg+=(--cpus-per-task="${CPUS_PER_TASK}")
   sbatch --parsable --account="${SLURM_ACCOUNT}" ${dep_arg[@]+"${dep_arg[@]}"} \
+    ${res_arg[@]+"${res_arg[@]}"} \
     --array="${list}%${THROTTLE}" --export="${exports}" slurm/real_noise.sh
 }
 

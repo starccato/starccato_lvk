@@ -407,6 +407,78 @@ def test_time_grid_spans_the_requested_window():
     assert np.allclose(np.diff(np.sort(t_values)), 1.0 / (n_time * df))
 
 
+def test_time_grid_centre_shifts_the_window_without_changing_its_width():
+    """tc_centre must be inert at 0.0 and shift, not resize, the window.
+
+    A narrow window centred away from the burst's true location has to reach
+    it -- this is the whole point of centring: a window sized for TRIGGER
+    timing error (a few ms) can only stay that narrow if it is aimed at the
+    known offset first.
+    """
+    like = _ToyLikelihood()  # burst sits at t=+12ms
+    half = 0.006
+
+    keep0, n_time, df, t0 = jim_likelihood._time_grid(like, half, 0.0)
+    keepc, _, _, tc = jim_likelihood._time_grid(like, half, 0.012)
+
+    assert np.isclose(t0.min(), -half, atol=1.0 / (n_time * df))
+    assert np.isclose(t0.max(), half, atol=1.0 / (n_time * df))
+    assert np.isclose(tc.min(), 0.012 - half, atol=1.0 / (n_time * df))
+    assert np.isclose(tc.max(), 0.012 + half, atol=1.0 / (n_time * df))
+    # same width, just relocated
+    assert keep0.size == keepc.size
+    # the burst at +12ms is outside the zero-centred window but inside the
+    # centred one
+    assert not np.any(np.abs(t0 - 0.012) < 1.0 / (n_time * df))
+    assert np.any(np.abs(tc - 0.012) < 1.0 / (n_time * df))
+
+
+def test_time_grid_default_centre_reproduces_uncentred_grid():
+    """tc_centre's default (0.0) must be a no-op, matching pre-centring code."""
+    like = _ToyLikelihood()
+    keep_a, _, _, t_a = jim_likelihood._time_grid(like, 0.05)
+    keep_b, _, _, t_b = jim_likelihood._time_grid(like, 0.05, 0.0)
+    assert np.array_equal(keep_a, keep_b)
+    assert np.array_equal(t_a, t_b)
+
+
+def test_narrow_centred_window_finds_the_burst_a_wide_uncentred_one_also_finds():
+    """A narrow, correctly-centred marginal must recover what motivated the
+    wide window in the first place -- not just be cheaper."""
+    import numpyro.distributions as dist
+
+    like = _ToyLikelihood()  # burst at t=+12ms
+    log_amp_sigma = 5.0
+
+    def marginal_logl(half, centre):
+        model, _, _ = jim_likelihood._build_numpyro_model(
+            like, ["z_0"], 1.0, log_amp_sigma, {},
+            marginalize_amplitude=True, marginalize_time=True,
+            tc_half_width=half, tc_centre=centre,
+        )
+        logpost = jim_likelihood.build_log_density_fn(model, {})
+        z = {"z_0": 0.0}
+        return float(logpost(z)) - float(dist.Normal(0.0, 1.0).log_prob(0.0))
+
+    wide_uncentred = marginal_logl(0.025, 0.0)  # historical default, reaches +12ms
+    narrow_centred = marginal_logl(0.006, 0.012)  # new: narrow but aimed right
+    narrow_uncentred = marginal_logl(0.006, 0.0)  # narrow and NOT aimed: must miss
+
+    # The Occam factor -log(n_t) scales with window width (tighter prior on
+    # t_c raises the marginal, independent of whether the burst is inside the
+    # window), so raw marginals at different widths are not directly
+    # comparable. log(half-width) undoes that to leading order, isolating the
+    # part driven by whether the burst was actually found.
+    density_wide = wide_uncentred + np.log(0.025)
+    density_narrow_centred = narrow_centred + np.log(0.006)
+    density_narrow_uncentred = narrow_uncentred + np.log(0.006)
+
+    # centring is what lets the narrow window match the wide one
+    assert np.isclose(density_narrow_centred, density_wide, atol=0.1)
+    # without centring, the same narrow width misses the burst by a wide margin
+    assert density_narrow_uncentred < density_narrow_centred - 1.0
+
+
 def test_amplitude_time_coefficients_match_direct_likelihood_calls():
     """One inverse FFT must reproduce <h_t|d> at every shift on the grid."""
     like = _ToyLikelihood()
@@ -426,19 +498,35 @@ def test_amplitude_time_coefficients_match_direct_likelihood_calls():
 
 
 def test_time_marginal_matches_brute_force_double_sum():
-    """The joint (A, t) marginal equals an explicit grid integral."""
+    """The joint (A, t) marginal equals an explicit grid integral.
+
+    The brute-force reference below hardcodes the UNIFORM amplitude grid's
+    exact formula, so this test only makes sense pinned to that quadrature
+    mode -- it is a check that the numpyro model reproduces a fixed reference
+    grid to numerical precision, not a check of quadrature accuracy (that is
+    tests/test_amplitude_quadrature.py's job, against a brute-force reference
+    of its own). Without pinning, this test silently rides whatever
+    STARCCATO_AMP_QUAD default is in effect and fails as soon as that default
+    is not "uniform" -- which it deliberately is not: see the union mode's
+    docstring in jim_likelihood.py for why it replaced uniform as the default.
+    """
     import numpyro.distributions as dist
 
-    like = _ToyLikelihood()
-    half, log_amp_sigma = 0.05, 5.0
-    model, _, _ = jim_likelihood._build_numpyro_model(
-        like, ["z_0"], 1.0, log_amp_sigma, {},
-        marginalize_amplitude=True, marginalize_time=True, tc_half_width=half,
-    )
-    logpost = jim_likelihood.build_log_density_fn(model, {})
-    z = {"z_0": 0.4}
-    log_prior = float(dist.Normal(0.0, 1.0).log_prob(z["z_0"]))
-    got = float(logpost(z)) - log_prior
+    original_mode = jim_likelihood._AMP_QUAD_MODE
+    jim_likelihood._AMP_QUAD_MODE = "uniform"
+    try:
+        like = _ToyLikelihood()
+        half, log_amp_sigma = 0.05, 5.0
+        model, _, _ = jim_likelihood._build_numpyro_model(
+            like, ["z_0"], 1.0, log_amp_sigma, {},
+            marginalize_amplitude=True, marginalize_time=True, tc_half_width=half,
+        )
+        logpost = jim_likelihood.build_log_density_fn(model, {})
+        z = {"z_0": 0.4}
+        log_prior = float(dist.Normal(0.0, 1.0).log_prob(z["z_0"]))
+        got = float(logpost(z)) - log_prior
+    finally:
+        jim_likelihood._AMP_QUAD_MODE = original_mode
 
     keep, n_time, df, t_values = jim_likelihood._time_grid(like, half)
     u_grid, u_log_prior, u_log_du = jim_likelihood._amplitude_grid(log_amp_sigma)
