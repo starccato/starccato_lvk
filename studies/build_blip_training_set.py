@@ -195,6 +195,14 @@ def main() -> None:
         unwh = unwhiten(denoised, c["seg"], c["peak_idx"])
         mid = c["seg"].n // 2
         wf = unwh[mid - CORE_HALF_WIDTH: mid + CORE_HALF_WIDTH]
+        # Peak-normalize before saving. Raw strain is ~1e-21 in magnitude --
+        # numerically below TrainValData.load's zero-variance safety check
+        # (np.finfo(float).eps, an ABSOLUTE threshold), which would flag every
+        # row as degenerate. TrainValData.load standardizes per-row to
+        # zero-mean/unit-variance regardless, so the absolute input scale is
+        # arbitrary; peak-normalizing just keeps it numerically well-behaved
+        # (matches the ~0.01-0.6 scale of the existing ccsne/blip datasets).
+        wf = wf / np.max(np.abs(wf))
         waveforms.append(wf)
         waveforms.append(-wf)  # polarity augmentation (log_amp > 0 cannot flip sign)
 
