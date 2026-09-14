@@ -8,27 +8,29 @@ contributing nothing where the likelihood looks.
 
 Pipeline per event: whiten with its own off-source PSD -> locate peak ->
 quality cut (in-band peak/floor >= 10) -> extract a 512-sample core,
-sign-aligned -> PCA-denoise (basis fit on the retained population, k=8,
-matches the flat-in-k plateau measured in Phase 0c) -> un-whiten back to raw
-strain (the physically meaningful template) -> augment with the negated copy
+sign-aligned -> split by physical event -> PCA-denoise (basis fit only on
+training events, k=8) -> un-whiten back to raw strain -> augment each
+partition independently with the negated copy
 (the VAE amplitude is exp(log_amp) > 0 and cannot flip polarity, so the
-decoder must see both signs) -> write an .npz TrainValData.load() can read
-directly (source=<path to this file>.npz).
+decoder must see both signs) -> write a fixed-split .npz TrainValData.load()
+reads without reshuffling augmented rows (source=<path to this file>.npz).
 
 Also saves three diagnostic figures per a handful of example events, so the
 pipeline's effect is visible rather than asserted:
   - fig_stage_raw_vs_denoised_<i>.pdf: whitened core before/after PCA denoise
   - fig_stage_unwhitened_<i>.pdf: final raw-strain training waveform
-  - fig_pca_spectrum.pdf: variance explained vs component, population-wide
+  - fig_pca_spectrum.pdf: variance explained vs component, training events
 
     ./.venv/bin/python studies/build_blip_training_set.py \
-        --l1-dir ../blip_train_o3a/L1/L1_O3a --h1-dir ../blip_train_o3a/H1/H1_O3a \
-        --out ../blip_train_o3a/blip_o3a_real.npz --plots ../blip_train_o3a/plots
+        --l1-dir ../blip_train_o3a/L1 --h1-dir ../blip_train_o3a/H1 \
+        --out ../blip_train_grouped/blip_o3a_grouped.npz
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
@@ -82,6 +84,8 @@ def collect_cores(stratified_dir: Path, ifo: str, run: str) -> list[dict]:
         core_wh = extract_core(seg, pk, sign_align=True)
         out.append({
             "ifo": ifo, "row": row, "ptf": ptf,
+            "event_id": f"{ifo}:{gps_tag}",
+            "bundle": str(b.resolve()),
             "peak_frequency": float(catalog.iloc[row].peak_frequency),
             "core_wh": core_wh, "seg": seg, "peak_idx": pk,
         })
@@ -91,6 +95,67 @@ def collect_cores(stratified_dir: Path, ifo: str, run: str) -> list[dict]:
           f"GPS dedup (-{n_dropped_dup} duplicate rows) -> {len(out)} after "
           f"peak/floor>={PTF_THRESHOLD:.0f} (-{n_dropped_ptf} below threshold)")
     return out
+
+
+def fit_grouped_preprocessor(cores, *, seed=0, train_fraction=0.8, rank=PCA_K):
+    """Split physical events, then fit the denoiser on training cores only."""
+    ids = [c["event_id"] for c in cores]
+    if len(set(ids)) != len(ids):
+        raise ValueError("Deduplicate physical events before splitting")
+    if not 0 < train_fraction < 1:
+        raise ValueError("train_fraction must be between zero and one")
+    order = np.random.RandomState(seed).permutation(len(cores))
+    cut = int(train_fraction * len(cores))
+    if cut <= rank or cut == len(cores):
+        raise ValueError("Insufficient training or validation events")
+    train, val = order[:cut], order[cut:]
+    x = np.asarray([cores[i]["core_wh"] for i in train])
+    mean = x.mean(axis=0)
+    _, singular, basis = np.linalg.svd(x - mean, full_matrices=False)
+    return train, val, mean, basis[:rank], singular
+
+
+def write_grouped_dataset(cores, destination, *, seed=0, train_fraction=0.8):
+    train, val, mean, basis, singular = fit_grouped_preprocessor(
+        cores, seed=seed, train_fraction=train_fraction
+    )
+    arrays, groups = {}, {}
+    for name, indices in [("train", train), ("val", val)]:
+        rows, ids = [], []
+        for i in indices:
+            c = cores[i]
+            denoised = mean + (c["core_wh"] - mean) @ basis.T @ basis
+            waveform = _read_back_core(
+                unwhiten(denoised, c["seg"], c["peak_idx"]), c["peak_idx"]
+            )
+            rows.extend([waveform, -waveform])
+            ids.extend([c["event_id"], c["event_id"]])
+        arrays[name] = np.asarray(rows)
+        groups[name] = np.asarray(ids)
+    # Even the global conditioning scale is fitted only on training events.
+    scale = float(np.std(arrays["train"]))
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Training waveforms have invalid scale")
+    metadata = {
+        "schema_version": 1, "data_seed": seed, "train_fraction": train_fraction,
+        "grouping": "detector plus integer GPS second; duplicate pipeline rows removed before selection",
+        "train_event_ids": [cores[i]["event_id"] for i in train],
+        "validation_event_ids": [cores[i]["event_id"] for i in val],
+        "preprocessing": "event-local PSD whitening and peak/floor>=10 selection; training-only PCA8 denoising; event-local unwhitening; sign augmentation after split",
+        "pca_rank": len(basis), "train_fitted_scale": scale,
+        "denoiser_sha256": hashlib.sha256(mean.tobytes() + basis.tobytes()).hexdigest(),
+        "sources": [{k: c[k] for k in ["event_id", "ifo", "row", "ptf", "bundle"]} |
+                    {"sha256": hashlib.sha256(Path(c["bundle"]).read_bytes()).hexdigest()} for c in cores],
+    }
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(destination, train=arrays["train"] / scale, val=arrays["val"] / scale,
+             train_groups=groups["train"], val_groups=groups["val"],
+             split_metadata=np.asarray(json.dumps(metadata)))
+    np.savez(destination.with_name(destination.stem + "_denoiser.npz"),
+             mean=mean, basis=basis, singular_values=singular)
+    destination.with_suffix(".json").write_text(json.dumps(metadata, indent=2))
+    return metadata
 
 
 def _read_back_core(unwhitened: np.ndarray, peak_idx: int) -> np.ndarray:
@@ -193,6 +258,8 @@ def main() -> None:
     p.add_argument("--run", default="O3a")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--plots", type=Path, default=None)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--train-fraction", type=float, default=0.8)
     args = p.parse_args()
 
     cores = (
@@ -205,40 +272,17 @@ def main() -> None:
     if len(cores) < PCA_K + 2:
         raise SystemExit(f"only {len(cores)} usable cores; need at least {PCA_K + 2}")
 
+    if args.out.exists():
+        raise SystemExit("Use a new output filename; do not overwrite historical datasets")
+    metadata = write_grouped_dataset(cores, args.out, seed=args.seed,
+                                     train_fraction=args.train_fraction)
     if args.plots:
-        make_plots(cores, args.plots)
-
-    all_wh = np.array([c["core_wh"] for c in cores])
-    mean = all_wh.mean(axis=0)
-    _, _, vt = np.linalg.svd(all_wh - mean, full_matrices=False)
-
-    waveforms = []
-    for c in cores:
-        denoised = mean + (c["core_wh"] - mean) @ vt[:PCA_K].T @ vt[:PCA_K]
-        unwh = unwhiten(denoised, c["seg"], c["peak_idx"])
-        wf = _read_back_core(unwh, c["peak_idx"])
-        waveforms.append(wf)
-        waveforms.append(-wf)  # polarity augmentation (log_amp > 0 cannot flip sign)
-
-    data = np.array(waveforms)
-
-    # Rescale to O(1). These are raw strain (~3e-22), and TrainValData.load
-    # rejects any row whose std is <= np.finfo(float).eps (2.2e-16) as
-    # "zero-variance" -- a guard calibrated for normalized data, which every
-    # physically-scaled raw-strain waveform trips. A single global factor is
-    # safe: load() standardizes each row to zero mean and unit variance anyway,
-    # so overall scale is discarded downstream and this changes nothing about
-    # the trained model. Scaling globally rather than per row keeps the
-    # relative amplitudes between events intact in the stored file.
-    scale = float(np.std(data))
-    if scale <= 0:
-        raise SystemExit("training set has zero global variance -- extraction failed")
-    data = data / scale
-    print(f"rescaled by 1/{scale:.3e} to O(1) for TrainValData's variance guard")
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(args.out, data=data)
-    print(f"wrote {data.shape[0]} waveforms ({data.shape[0]//2} cores x2 polarity) -> {args.out}")
-    print(f"  load with: TrainValData.load(source='{args.out}')")
+        # These population plots are illustrative only, and are explicitly
+        # confined to training events so even their fitted basis is disjoint.
+        ids = set(metadata["train_event_ids"])
+        make_plots([c for c in cores if c["event_id"] in ids], args.plots)
+    print(f"wrote fixed split: {len(metadata['train_event_ids'])} training / "
+          f"{len(metadata['validation_event_ids'])} validation events -> {args.out}")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
-
+*.json
+out_*
 *.tgz
 *.tzg
 *.tar

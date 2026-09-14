@@ -155,6 +155,52 @@ def _analysis_from_bundle(
     return strain, psd, full_strain, float(trigger_time)
 
 
+def _crop_strain_about_trigger(
+    strain: TimeSeries, trigger_time: float, duration: float
+) -> TimeSeries:
+    """Return exactly ``duration`` seconds centred on ``trigger_time``.
+
+    Analysis bundles intentionally retain the longer acquisition segment used
+    by the PSD/data-quality workflow.  Burst inference does not need to FFT all
+    of that strain: the Starccato waveform itself is 512 samples (0.125 s at
+    4096 Hz).  Cropping here keeps the stored bundle and PSD unchanged while
+    putting only the requested trigger-centred interval into the likelihood.
+    """
+    if not np.isfinite(duration) or duration <= 0:
+        raise ValueError("analysis_duration must be a finite positive number.")
+    dt = float(strain.dt.value)
+    n_samples_float = float(duration) / dt
+    n_samples = int(round(n_samples_float))
+    if n_samples < 2 or not np.isclose(
+        n_samples * dt, duration, atol=dt * 1e-6
+    ):
+        raise ValueError(
+            f"analysis_duration={duration} s is not an integer number of "
+            f"samples at dt={dt} s."
+        )
+    if n_samples > len(strain):
+        raise ValueError(
+            f"analysis_duration={duration} s requires {n_samples} samples, "
+            f"but the available strain contains only {len(strain)}."
+        )
+
+    times = np.asarray(strain.times.value, dtype=np.float64)
+    centre = int(round((float(trigger_time) - float(times[0])) / dt))
+    start = centre - n_samples // 2
+    stop = start + n_samples
+    if start < 0 or stop > len(strain):
+        raise ValueError(
+            f"A {duration} s interval centred on trigger_time={trigger_time} "
+            "is not contained in the available strain segment."
+        )
+    cropped = strain[start:stop]
+    if len(cropped) != n_samples:  # pragma: no cover - defensive
+        raise RuntimeError(
+            f"Expected {n_samples} cropped samples, got {len(cropped)}."
+        )
+    return cropped
+
+
 def _line_notch_mask(
     freq: np.ndarray,
     psd: np.ndarray,
@@ -304,6 +350,7 @@ def prepare_multi_detector_data(
     flow: float = FLOW,
     fmax: float = FMAX,
     roll_off: float = 0.01,
+    analysis_duration: Optional[float] = None,
 ) -> MultiDetPreparedData:
     """
     Prepare multi-detector data products for JIM analysis.
@@ -319,6 +366,10 @@ def prepare_multi_detector_data(
         supplied, the trigger time is inferred from the bundle metadata if not provided.
     flow, fmax
         Frequency band limits used to mask the likelihood.
+    analysis_duration
+        Optional trigger-centred strain duration used by the likelihood.  The
+        source bundle and its off-source PSD remain unchanged.  ``None`` keeps
+        the full stored strain segment for backward compatibility.
     """
     if not detectors:
         raise ValueError("At least one detector must be specified.")
@@ -347,6 +398,11 @@ def prepare_multi_detector_data(
         if trigger_time_inferred is None:
             raise ValueError(
                 "Trigger time could not be determined from inputs."
+            )
+
+        if analysis_duration is not None:
+            strain = _crop_strain_about_trigger(
+                strain, trigger_time_inferred, analysis_duration
             )
 
         data = _frequency_domain_representation(

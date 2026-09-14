@@ -12,6 +12,7 @@ Then copy down that cohort's ``results.json`` and ``collection_summary.json``.
 import argparse
 import glob
 import json
+import math
 from pathlib import Path
 
 CLASSES = ("noise", "inj_ccsn", "inj_glitch", "real_glitch")
@@ -108,6 +109,13 @@ def main() -> None:
         glob.glob(str(args.outdir / "failures" / "e*_*.json"))
     )
     failures = [json.loads(Path(path).read_text()) for path in failure_files]
+    invalid = [
+        row
+        for row in rows
+        if row.get("analysis_valid") is False
+        or not isinstance(row.get("log_odds"), (int, float))
+        or not math.isfinite(float(row["log_odds"]))
+    ]
 
     print(f"{len(rows)} rows -> {output}")
     for cls in args.expected_classes:
@@ -132,6 +140,15 @@ def main() -> None:
                 f"  e{failure['index']}:{failure['cls']} "
                 f"{failure['error_type']}: {failure['error']}"
             )
+    if invalid:
+        print(
+            f"{len(invalid)} flagged invalid analyses (excluded from science summaries):"
+        )
+        for row in invalid:
+            print(
+                f"  e{row['index']}:{row['cls']} invalid terms="
+                f"{row.get('invalid_evidence_terms', [])}"
+            )
     if rejected_indices:
         print(
             f"{len(rejected_indices)} trigger(s) excluded after strain acquisition failure: "
@@ -151,6 +168,17 @@ def main() -> None:
         "missing": [{"index": index, "cls": cls} for index, cls in missing],
         "rejected_triggers": rejected,
         "n_failures": len(failures),
+        "n_invalid_analyses": len(invalid),
+        "invalid_analyses": [
+            {
+                "index": int(row["index"]),
+                "cls": row["cls"],
+                "invalid_evidence_terms": row.get(
+                    "invalid_evidence_terms", []
+                ),
+            }
+            for row in invalid
+        ],
     }
     (args.outdir / "collection_summary.json").write_text(
         json.dumps(collection, indent=2, sort_keys=True) + "\n"

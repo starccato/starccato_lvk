@@ -62,6 +62,7 @@ from snr_vs_odds_roc_coherent import (
 from starccato_jax.data.training_data import TrainValData
 from starccato_jax.waveforms import get_model
 
+
 class CleanSegmentRejected(RuntimeError):
     """Raised when a noise segment fails the whitening gate at preparation."""
 
@@ -73,7 +74,8 @@ PRODUCTION_CLASSES = ("noise", "inj_ccsn", "real_glitch")
 # h_+ = h_x convention, so it MUST NOT be analysed with the current recovery
 # model -- the version check below is what enforces that.
 MANIFEST_SCHEMA_VERSION = 3
-RESULT_SCHEMA_VERSION = 3
+RESULT_SCHEMA_VERSION = 4
+DEFAULT_ANALYSIS_DURATION = 1.0
 CLASS_SEED_OFFSET = {
     "noise": 1,
     "inj_ccsn": 2,
@@ -317,9 +319,7 @@ def prep_index(
         if bad:
             message = (
                 f"noise segment fails whitening in {', '.join(bad)} "
-                + ", ".join(
-                    f"{n} mean={noise_dq[n]['mean']:.1f}" for n in bad
-                )
+                + ", ".join(f"{n} mean={noise_dq[n]['mean']:.1f}" for n in bad)
                 + f" (limit {max_mean_whitened_power})"
             )
             if require_clean_noise:
@@ -501,10 +501,19 @@ def analyse_manifest(
     map_maxiter=400,
     save_artifacts=False,
     time_marginal=False,
+    time_method="grid",
+    polarization_marginal=False,
+    continuous_oversample=0,
+    nested_num_live_points=250,
+    nested_max_samples=20000,
+    nested_dlogz=0.1,
+    nested_gradient_guided=True,
+    nested_difficult_model=False,
     signal_model="ccsne",
     glitch_model="blip",
     tc_half_width=None,
     tc_centre_on_trigger=True,
+    analysis_duration=DEFAULT_ANALYSIS_DURATION,
 ) -> None:
     detectors = manifest["detectors"]
     flow, fmax = manifest["band"]
@@ -516,8 +525,16 @@ def analyse_manifest(
     failures_dir.mkdir(parents=True, exist_ok=True)
     analysis_provenance = _runtime_provenance((signal_model, glitch_model))
     sampler_config = {
-        "engine": "nuts",
-        "lnz_method": "morph",
+        "engine": "nested",
+        "nested_num_live_points": int(nested_num_live_points),
+        "nested_max_samples": int(nested_max_samples),
+        "nested_dlogz": float(nested_dlogz),
+        "nested_gradient_guided": bool(nested_gradient_guided),
+        "nested_difficult_model": bool(nested_difficult_model),
+        "time_method": str(time_method),
+        "polarization_marginal": bool(polarization_marginal),
+        "continuous_oversample": int(continuous_oversample),
+        "lnz_method": "nested",
         "num_warmup": int(num_warmup),
         "num_samples_per_chain": int(num_samples),
         "num_chains": int(num_chains),
@@ -543,8 +560,9 @@ def analyse_manifest(
         "tc_centre_detector": (
             manifest["glitch_det"] if tc_centre_on_trigger else None
         ),
-        "nested_fallback_num_live_points": 300,
-        "nested_fallback_max_samples": 6000,
+        "analysis_duration_seconds": float(analysis_duration),
+        "nested_sampling": "required_dlogz",
+        "verify_logz_threshold": None,
         "flow": float(flow),
         "fmax": float(fmax),
     }
@@ -592,6 +610,7 @@ def analyse_manifest(
                 glitch_model=glitch_model,
                 flow=flow,
                 fmax=fmax,
+                analysis_duration=analysis_duration,
                 num_warmup=num_warmup,
                 num_samples=num_samples,
                 num_chains=num_chains,
@@ -602,9 +621,18 @@ def analyse_manifest(
                 rng_seed=rng_seed,
                 save_artifacts=save_artifacts,
                 save_diagnostics=True,
-                lnz_method="morph",
+                allow_nested_fallback=False,
+                verify_logz_threshold=None,
                 noise_scale_marginal=nsm,
                 time_marginal=time_marginal,
+                time_method=time_method,
+                polarization_marginal=polarization_marginal,
+                continuous_oversample=continuous_oversample,
+                nested_num_live_points=nested_num_live_points,
+                nested_max_samples=nested_max_samples,
+                nested_dlogz=nested_dlogz,
+                nested_gradient_guided=nested_gradient_guided,
+                nested_difficult_model=nested_difficult_model,
                 tc_half_width=(
                     tc_half_width
                     if tc_half_width is not None
@@ -613,10 +641,20 @@ def analyse_manifest(
                 tc_centre_detector=(
                     manifest["glitch_det"] if tc_centre_on_trigger else None
                 ),
-                nested_num_live_points=300,
-                nested_max_samples=6000,
             )
             gl = r.get("glitch", {})
+            finite_glitch = [
+                float(value) for value in gl.values() if np.isfinite(value)
+            ]
+            evidence_failures = int(r.get("evidence_failures", 0))
+            invalid_terms = sorted(
+                name
+                for name, status in r.get("evidence_status", {}).items()
+                if status.get("status") == "failed"
+            )
+            analysis_valid = bool(
+                evidence_failures == 0 and np.isfinite(float(r["bcr_log"]))
+            )
             row = {
                 "schema_version": RESULT_SCHEMA_VERSION,
                 "campaign_id": manifest["campaign_id"],
@@ -631,7 +669,7 @@ def analyse_manifest(
                 "rng_seed": rng_seed,
                 "logZ_signal": float(r["signal"]["logZ"]),
                 "logZ_glitch": (
-                    float(np.nanmax(list(gl.values()))) if gl else float("nan")
+                    max(finite_glitch) if finite_glitch else float("nan")
                 ),
                 "logZ_glitch_by_detector": {
                     key: float(value) for key, value in gl.items()
@@ -646,9 +684,11 @@ def analyse_manifest(
                 "signal_fit_suspect": r.get("signal_fit_suspect"),
                 "data_quality": r.get("data_quality", {}),
                 "data_quality_failed": r.get("data_quality_failed", []),
-                "evidence_failures": int(r.get("evidence_failures", 0)),
+                "evidence_failures": evidence_failures,
                 "evidence_fallbacks": int(r.get("evidence_fallbacks", 0)),
                 "evidence_status": r.get("evidence_status", {}),
+                "analysis_valid": analysis_valid,
+                "invalid_evidence_terms": invalid_terms,
                 "nuts_diagnostics": r.get("nuts_diagnostics", {}),
                 "map_initialization": r.get("map_initialization", {}),
                 "sampler": sampler_config,
@@ -657,10 +697,18 @@ def analyse_manifest(
             }
             _write_json_atomic(out_json, row)
             failure_json.unlink(missing_ok=True)
-            _log(
-                index,
-                f"{cls:>11s} done: snr={row['snr']:6.1f} logBCR={row['log_odds']:9.1f}",
-            )
+            if analysis_valid:
+                _log(
+                    index,
+                    f"{cls:>11s} done: snr={row['snr']:6.1f} "
+                    f"logBCR={row['log_odds']:9.1f}",
+                )
+            else:
+                _log(
+                    index,
+                    f"{cls:>11s} FLAGGED INVALID: evidence terms="
+                    f"{invalid_terms}; logBCR={row['log_odds']}",
+                )
         except Exception as exc:  # noqa: BLE001
             failed_classes.append(cls)
             _write_json_atomic(
@@ -678,6 +726,7 @@ def analyse_manifest(
                     "analysis_provenance": analysis_provenance,
                     "runtime_seconds": time.perf_counter() - started,
                     "diagnostics_directory": str(analysis_dir.resolve()),
+                    "nested_diagnostics": getattr(exc, "diagnostics", None),
                     "error_type": type(exc).__name__,
                     "error": str(exc),
                     "traceback": traceback.format_exc(),
@@ -709,6 +758,16 @@ def prune_completed_index(manifest: dict, outdir: Path) -> None:
         for cls in classes
     )
     if not complete:
+        return
+    result_rows = [
+        json.loads((results_dir / f"e{index}_{cls}.json").read_text())
+        for cls in classes
+    ]
+    if any(row.get("analysis_valid") is False for row in result_rows):
+        _log(
+            index,
+            "retaining bundles + diagnostics for flagged invalid analysis",
+        )
         return
     edir = outdir / f"e{index}"
     # ponytail: concurrent per-class tasks may race to prune; rmtree with
@@ -743,6 +802,13 @@ def main() -> None:
     p.add_argument("--noise-offset", type=float, default=100.0)
     p.add_argument("--flow", type=float, default=300.0)
     p.add_argument("--fmax", type=float, default=800.0)
+    p.add_argument(
+        "--analysis-duration",
+        type=float,
+        default=DEFAULT_ANALYSIS_DURATION,
+        help="Trigger-centred strain duration in seconds used by the likelihood "
+        "(default: 1 s). The stored 4 s bundle and off-source PSD are unchanged.",
+    )
     p.add_argument("--num-warmup", type=int, default=500)
     p.add_argument("--num-samples", type=int, default=1000)
     p.add_argument("--num-chains", type=int, default=2)
@@ -787,55 +853,59 @@ def main() -> None:
     # same events the production decoder was scored on.
     p.add_argument("--signal-model", default="ccsne")
     p.add_argument("--glitch-model", default="blip")
+    p.add_argument("--time-method", choices=("grid", "sample"), default="grid")
+    p.add_argument("--polarization-marginal", action="store_true")
+    p.add_argument("--continuous-oversample", type=int, default=0)
+    p.add_argument("--nested-live-points", type=int, default=250)
+    p.add_argument("--nested-max-samples", type=int, default=20000)
+    p.add_argument("--nested-dlogz", type=float, default=0.1)
+    p.add_argument("--nested-proposal", choices=("gradient", "slice"), default="gradient")
+    p.add_argument("--nested-difficult-model", action="store_true")
     p.add_argument(
         "--time-marginal",
         action="store_true",
-        help="Marginalise the transient time over +-25 ms in BOTH hypotheses. "
-             "Without it the coherent signal is pinned at t_c + dt_i (the "
-             "geocentre arrival delay) while the detector-local glitch sits at "
-             "the trigger, so a trigger-centred glitch can be rejected because "
-             "the signal template cannot reach it rather than because it is the "
-             "wrong shape.",
+        help="Integrate the transient time in BOTH hypotheses (default +-10 ms). "
+        "Without it the coherent signal is pinned at t_c + dt_i (the "
+        "geocentre arrival delay) while the detector-local glitch sits at "
+        "the trigger, so a trigger-centred glitch can be rejected because "
+        "the signal template cannot reach it rather than because it is the "
+        "wrong shape.",
     )
     p.add_argument(
         "--tc-half-width",
         type=float,
         default=None,
-        help="Half-width in seconds of the marginalised transient-time window "
-             "(only used with --time-marginal). Default (unset) reproduces the "
-             "historical +-25 ms, sized to cover the full geocentre-delay span "
-             "for ANY sky. With --tc-centre-on-trigger (on by default) the "
-             "window only has to absorb the trigger's own timing error, which "
-             "is much smaller: measured on 49 real O3b blips with in-band "
-             "peak/floor>=10, |peak-trigger| is 0.24 ms median, 0.59 ms at "
-             "p90, 12.1 ms at p99. A few ms (e.g. 0.01) is physical; 0.025 is "
-             "~100x that and buys nothing once the window is centred.",
+        help="Half-width in seconds of the uniform transient-time prior "
+        "(only used with --time-marginal; default 0.01). The coherent "
+        "geocentric window is centred on the trigger-host detector's delay. "
+        "Changing this width changes the evidence prior; validate timing "
+        "coverage before narrowing it.",
     )
     p.add_argument(
         "--no-tc-centre-on-trigger",
         dest="tc_centre_on_trigger",
         action="store_false",
         help="Disable centring the signal hypothesis's time window on the "
-             "trigger-hosting detector's known geocentre delay (computed from "
-             "the manifest's fixed sky). Centring is what lets --tc-half-width "
-             "be narrowed safely; without it the window must stay wide enough "
-             "to reach the delay by chance. On by default.",
+        "trigger-hosting detector's known geocentre delay (computed from "
+        "the manifest's fixed sky). Centring is what lets --tc-half-width "
+        "be narrowed safely; without it the window must stay wide enough "
+        "to reach the delay by chance. On by default.",
     )
     p.add_argument(
         "--require-clean-noise",
         action="store_true",
         help="Reject an event at preparation when its noise segment fails the "
-             "whitening check in ANY detector. A segment whose lines are not "
-             "described by the off-source PSD makes every evidence on it "
-             "unreliable, so for a methods campaign it is cleaner to select "
-             "usable segments up front than to filter afterwards.",
+        "whitening check in ANY detector. A segment whose lines are not "
+        "described by the off-source PSD makes every evidence on it "
+        "unreliable, so for a methods campaign it is cleaner to select "
+        "usable segments up front than to filter afterwards.",
     )
     p.add_argument(
         "--max-mean-whitened-power",
         type=float,
         default=10.0,
         help="Whitening limit for --require-clean-noise (mean per-bin whitened "
-             "power; 1.0 is perfect).",
+        "power; 1.0 is perfect).",
     )
     p.add_argument(
         "--keep-bundles",
@@ -851,8 +921,8 @@ def main() -> None:
         "--save-artifacts",
         action="store_true",
         help="Write per-class signal/samples.npz posterior draws (needed by "
-             "studies/plot_waveform_reconstruction.py). Off by default because "
-             "a full population run would emit hundreds of these.",
+        "studies/plot_waveform_reconstruction.py). Off by default because "
+        "a full population run would emit hundreds of these.",
     )
     args = p.parse_args()
 
@@ -878,8 +948,16 @@ def main() -> None:
         )
     if args.flow >= args.fmax:
         p.error("--flow must be lower than --fmax")
-    if args.num_chains < 2:
-        p.error("NUTS+MorphLnZ production analyses require --num-chains >= 2")
+    if args.analysis_duration <= 0:
+        p.error("--analysis-duration must be positive")
+    if args.nested_live_points < 1 or args.nested_max_samples <= args.nested_live_points:
+        p.error("--nested-max-samples must exceed positive --nested-live-points")
+    if not np.isfinite(args.nested_dlogz) or args.nested_dlogz <= 0:
+        p.error("--nested-dlogz must be finite and positive")
+    if args.continuous_oversample < 0:
+        p.error("--continuous-oversample must be nonnegative")
+    if args.continuous_oversample and not (args.time_marginal and args.time_method == "sample"):
+        p.error("--continuous-oversample requires --time-marginal --time-method sample")
     if (
         min(
             args.num_warmup,
@@ -1038,10 +1116,19 @@ def main() -> None:
             map_maxiter=args.map_maxiter,
             save_artifacts=args.save_artifacts,
             time_marginal=args.time_marginal,
+            time_method=args.time_method,
+            polarization_marginal=args.polarization_marginal,
+            continuous_oversample=args.continuous_oversample,
+            nested_num_live_points=args.nested_live_points,
+            nested_max_samples=args.nested_max_samples,
+            nested_dlogz=args.nested_dlogz,
+            nested_gradient_guided=args.nested_proposal == "gradient",
+            nested_difficult_model=args.nested_difficult_model,
             signal_model=args.signal_model,
             glitch_model=args.glitch_model,
             tc_half_width=args.tc_half_width,
             tc_centre_on_trigger=args.tc_centre_on_trigger,
+            analysis_duration=args.analysis_duration,
         )
         # newSNR/chi^2 baseline: seconds per class, no sampling. Runs on every
         # prepared class (skips existing rows), so the last class task to

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import copy
+import time
 import types
 from pathlib import Path
 from typing import Callable, Dict, Mapping, Optional, Sequence
@@ -21,7 +22,6 @@ from starccato_jax.waveforms import MODELS, get_model
 
 from .model_registry import is_blip_like, model_label, resolve_model
 
-from .evidence import EvidenceResult, evidence_with_fallback
 from .jim_waveform import StarccatoJimWaveform, StarccatoGlitchWaveform
 from .jim_likelihood import (
     LikelihoodRunResult,
@@ -36,6 +36,7 @@ from .jim_likelihood import (
     build_log_density_fn,
     _build_numpyro_model,
     _TC_HALF_WIDTH_S,
+    _TC_UNCENTRED_MIN_HALF_WIDTH_S,
 )
 from .post_proc.jim_plots import (
     plot_data_overview,
@@ -60,10 +61,11 @@ def _clone_no_response_detector(detector_obj):
     det_copy = copy.deepcopy(detector_obj)
 
     def _fd_response_noresp(self, frequency, h_sky, params, **kwargs):
+        shift = jnp.exp(-2j * jnp.pi * frequency * params.get("t_c", 0.0))
         if "p" in h_sky:
-            return h_sky["p"]
+            return h_sky["p"] * shift
         if "c" in h_sky:
-            return h_sky["c"]
+            return h_sky["c"] * shift
         return jnp.zeros_like(frequency, dtype=jnp.complex64)
 
     det_copy.fd_response = types.MethodType(_fd_response_noresp, det_copy)
@@ -105,73 +107,6 @@ def _signal_fit_suspect(
     )
 
 
-def _per_detector_signal_seeds(
-    prepared,
-    signal_waveform,
-    latent_names,
-    extrinsics,
-    *,
-    rng_key,
-    latent_sigma,
-    log_amp_sigma,
-    num_starts: int,
-    maxiter: int,
-    nsm_kwargs: Mapping[str, object],
-) -> list[Dict[str, float]]:
-    """MAP latents from each detector alone, as starts for the joint coherent fit.
-
-    The coherent signal model shares one latent vector across detectors, so its
-    high-density basin occupies a far smaller fraction of the prior volume than
-    any single detector's does. A blind multistart search that comfortably finds
-    the basin for one detector can miss it entirely for the network -- observed
-    in the v043 campaign as loud injections (network SNR > 100) returning
-    logZ_signal ~ 0 with clean sampler diagnostics, because the optimiser never
-    located the signal at all.
-
-    Fitting each detector on its own is cheap (the same 5+1 dimensional problem
-    the single-detector campaign solves reliably) and its solution is a strong
-    guess for the joint one: a real coherent signal has nearly the same latents
-    in both detectors, differing only through the antenna response. These points
-    are supplied as extra starts, so they can only raise the MAP maximum -- the
-    blind design still runs and still wins when it finds something better.
-    """
-    seeds: list[Dict[str, float]] = []
-    for det_index, det in enumerate(prepared.detectors):
-        try:
-            single_likelihood = build_transient_likelihood(
-                [det],
-                signal_waveform,
-                trigger_time=prepared.trigger_time,
-                duration=prepared.duration,
-                post_trigger_duration=prepared.post_trigger_duration,
-            )
-            single_map = find_multistart_map(
-                single_likelihood,
-                latent_names=latent_names,
-                fixed_params=extrinsics,
-                rng_key=jax.random.fold_in(rng_key, det_index),
-                latent_sigma=latent_sigma,
-                log_amp_sigma=log_amp_sigma,
-                num_starts=num_starts,
-                start_design="sobol",
-                log_amp_starts=(-2.0, 0.0, 2.0, 4.0, 6.0),
-                maxiter=maxiter,
-                **nsm_kwargs,
-            )
-        except Exception as exc:  # noqa: BLE001
-            # A seed is an optimisation convenience, never a correctness
-            # requirement: fall back to the blind design rather than failing
-            # the whole event.
-            print(
-                f"[initialization] WARNING: {det.name} seed fit failed "
-                f"({type(exc).__name__}: {exc}); continuing without it.",
-                flush=True,
-            )
-            continue
-        seeds.append(dict(single_map.values))
-    return seeds
-
-
 def _analytic_noise_logz(detector) -> float:
     """Log-evidence of the noise-only hypothesis, in the JIM likelihood convention.
 
@@ -186,101 +121,6 @@ def _analytic_noise_logz(detector) -> float:
     convention is therefore simply ``log Z_noise = 0`` for every detector.
     """
     return 0.0
-
-
-def _compute_morphz_evidence(
-    samples: Dict[str, np.ndarray],
-    log_posterior: np.ndarray,
-    latent_names: Sequence[str],
-    include_log_amp: bool,
-    model,
-    fixed_params: Mapping[str, float],
-    outdir: Path,
-    label: str,
-    *,
-    fallback: Optional[Callable[[], EvidenceResult]] = None,
-    log_amp_sigma: float = 1.0,
-    verify_logz_threshold: Optional[float] = 50.0,
-    rail_sigma: float = 2.5,
-) -> EvidenceResult:
-    """Estimate ``log Z`` from NUTS samples with morphZ (+ optional fallback).
-
-    Returns an :class:`EvidenceResult` so callers can record which estimator
-    produced the value and surface morphZ failures instead of silently emitting
-    ``NaN`` into the BCR. When the ``log_amp`` posterior is railed (mean beyond
-    ``rail_sigma`` prior sigmas) or the evidence is large, the nested ``fallback``
-    is run as a cross-check, because morphZ gives finite-but-wrong evidences on
-    such hard posteriors.
-    """
-    if log_posterior is None:
-        return EvidenceResult.failed(
-            "no log-posterior values supplied", n_attempts=0
-        )
-
-    railed = False
-    # railing detection works from reconstructed log_amp draws too, so it is
-    # independent of whether log_amp is a morphZ column (include_log_amp)
-    if "log_amp" in samples and log_amp_sigma > 0:
-        railed = bool(
-            abs(float(np.mean(samples["log_amp"])))
-            > rail_sigma * log_amp_sigma
-        )
-
-    outdir.mkdir(parents=True, exist_ok=True)
-    columns: list[np.ndarray] = []
-    param_names: list[str] = []
-    latent_names = list(latent_names)
-    for name in latent_names:
-        arr = np.asarray(samples[name])
-        if arr.ndim == 1:
-            columns.append(arr[:, None])
-            param_names.append(name)
-        else:
-            for idx_col in range(arr.shape[1]):
-                columns.append(arr[:, idx_col][:, None])
-                param_names.append(f"{name}_{idx_col}")
-    if include_log_amp and "log_amp" in samples:
-        columns.append(np.asarray(samples["log_amp"])[:, None])
-        param_names.append("log_amp")
-    post_samples = np.hstack(columns)
-    logpost_values = np.asarray(log_posterior)
-
-    log_density_fn = build_log_density_fn(model, {})
-    fixed_params = dict(fixed_params)
-
-    def lp_fn(theta: np.ndarray) -> float:
-        idx = 0
-        params = {}
-        for name in latent_names:
-            arr = np.asarray(samples[name])
-            if arr.ndim == 1:
-                params[name] = jnp.array(theta[idx])
-                idx += 1
-            else:
-                size = arr.shape[1]
-                params[name] = jnp.array(theta[idx : idx + size])
-                idx += size
-        if include_log_amp and "log_amp" in samples:
-            params["log_amp"] = jnp.array(theta[idx])
-        params.update(fixed_params)
-        return float(log_density_fn(params))
-
-    result = evidence_with_fallback(
-        post_samples,
-        lp_fn,
-        log_posterior_values=logpost_values,
-        param_names=param_names,
-        output_path=outdir,
-        label=label,
-        fallback=fallback,
-        verify=railed,
-        verify_logz_threshold=verify_logz_threshold,
-    )
-    if not result.ok:
-        print(f"[evidence] '{label}' failed: {result.message}")
-    elif result.status != "ok":
-        print(f"[evidence] '{label}' used {result.method} ({result.message})")
-    return result
 
 
 def _nested_evidence(
@@ -1010,32 +850,52 @@ def run_bcr_posteriors(
     ci: tuple[int, int] = (5, 95),
     alpha: float = 1.0,
     beta: float = 0.5,
-    lnz_method: str = "morph",
-    nested_num_live_points: int = 500,
+    nested_num_live_points: int = 250,
+    nested_dlogz: float = 0.1,
+    polarization_marginal: bool = False,
+    time_method: str = "grid",
+    continuous_oversample: int = 0,
+    nested_gradient_guided: bool = True,
+    nested_difficult_model: bool = False,
     nested_max_samples: int = 20000,
     nested_num_posterior_samples: Optional[int] = None,
     flow: Optional[float] = None,
     fmax: Optional[float] = None,
+    analysis_duration: Optional[float] = None,
     noise_scale_marginal: bool = False,
     nsm_a: float = 100.0,
     nsm_b: Optional[float] = None,
     nsm_per_detector: bool = True,
-    verify_logz_threshold: Optional[float] = 50.0,
     amplitude_marginal: bool = True,
     time_marginal: bool = False,
     tc_half_width: float = _TC_HALF_WIDTH_S,
     tc_centre_detector: Optional[str] = None,
-    signal_map_seed_per_detector: bool = True,
     suspect_signal_margin: Optional[float] = 20.0,
     dq_max_mean_whitened_power: float = 10.0,
 ) -> Dict[str, Dict[str, float]]:
-    if lnz_method.lower() != "nested" and num_chains < 2:
-        raise ValueError("NUTS BCR analyses require at least two chains.")
+    analysis_started = time.perf_counter()
+    if (
+        time_marginal
+        and tc_centre_detector is None
+        and tc_half_width < _TC_UNCENTRED_MIN_HALF_WIDTH_S
+    ):
+        # An uncentred window must still be able to reach -dt_i, which is up to
+        # ~21 ms. Narrowing it without naming the host detector would silently
+        # forbid the signal hypothesis from placing the burst at the trigger --
+        # the exact asymmetry time marginalization exists to remove.
+        raise ValueError(
+            f"tc_half_width={tc_half_width} s is narrower than the "
+            f"{_TC_UNCENTRED_MIN_HALF_WIDTH_S} s geocentre-delay span, so it "
+            "is only valid with tc_centre_detector set. Pass the detector the "
+            "trigger was measured at, or widen the window."
+        )
     detector_names = [det.upper() for det in detectors]
     bundle_map = _normalise_bundle_paths(bundle_paths)
     # marginalize_amplitude removes the low-amplitude NUTS funnel (and one
     # dimension); it rides in nsm_kwargs because every model/sampler/evidence
     # call must agree on it.
+    if time_method not in {"grid", "sample"}:
+        raise ValueError("time_method must be 'grid' or 'sample'")
     nsm_kwargs = dict(
         noise_scale_marginal=noise_scale_marginal,
         nsm_a=nsm_a,
@@ -1047,7 +907,9 @@ def run_bcr_posteriors(
         # detector-local glitch sits at the trigger, so a trigger-centred
         # glitch can be rejected for being unreachable rather than the wrong
         # shape. Both hypotheses share the window, so the Occam factor matches.
-        marginalize_time=time_marginal,
+        marginalize_time=time_marginal and time_method == "grid",
+        sample_time=time_marginal and time_method == "sample",
+        continuous_oversample=continuous_oversample,
         tc_half_width=tc_half_width,
     )
 
@@ -1056,6 +918,9 @@ def run_bcr_posteriors(
         prepare_kwargs["flow"] = flow
     if fmax is not None:
         prepare_kwargs["fmax"] = fmax
+    if analysis_duration is not None:
+        prepare_kwargs["analysis_duration"] = analysis_duration
+    preparation_started = time.perf_counter()
     prepared = prepare_multi_detector_data(
         detector_names,
         trigger_time=trigger_time,
@@ -1116,13 +981,11 @@ def run_bcr_posteriors(
             )
         )
         tc_centre_signal = -dt_host
-    signal_nsm_kwargs = {**nsm_kwargs, "tc_centre": tc_centre_signal}
+    signal_nsm_kwargs = {
+        **nsm_kwargs, "tc_centre": tc_centre_signal,
+        "sample_polarization": polarization_marginal,
+    }
 
-    lnz_method = lnz_method.lower()
-    if lnz_method not in {"morph", "nested"}:
-        raise ValueError("lnz_method must be 'morph' or 'nested'.")
-
-    use_nested = lnz_method == "nested"
 
     rng_master = jax.random.PRNGKey(rng_seed)
 
@@ -1132,6 +995,11 @@ def run_bcr_posteriors(
         "noise": {},
         "nuts_diagnostics": {},
         "map_initialization": {},
+        "component_runtime_seconds": {
+            "preparation": time.perf_counter() - preparation_started,
+            "signal": None,
+            "glitch": {},
+        },
     }
 
     # Data quality, recorded for EVERY event. The whitening check already existed
@@ -1162,6 +1030,7 @@ def run_bcr_posteriors(
         )
 
     # Coherent signal run
+    signal_started = time.perf_counter()
     signal_model_obj = resolve_model(signal_model)
     signal_waveform = StarccatoJimWaveform(
         model=signal_model_obj,
@@ -1178,135 +1047,21 @@ def run_bcr_posteriors(
     )
 
     signal_rng = jax.random.fold_in(rng_master, 0)
-    signal_map_result = None
-    signal_map_seeds = None
-    if (
-        map_initialization
-        and not use_nested
-        and signal_map_seed_per_detector
-        and len(prepared.detectors) > 1
-    ):
-        signal_map_seeds = _per_detector_signal_seeds(
-            prepared,
-            signal_waveform,
-            signal_latent_names,
-            extrinsics,
-            rng_key=jax.random.fold_in(signal_rng, 20_000),
-            latent_sigma=latent_sigma_signal,
-            log_amp_sigma=log_amp_sigma_signal,
-            num_starts=max(8, map_num_starts // 4),
-            maxiter=map_maxiter,
-            nsm_kwargs=signal_nsm_kwargs,
-        )
-    if use_nested:
-        signal_result = run_nested_sampling(
-            signal_likelihood,
-            latent_names=signal_latent_names,
-            fixed_params=extrinsics,
-            rng_key=signal_rng,
-            latent_sigma=latent_sigma_signal,
-            log_amp_sigma=log_amp_sigma_signal,
-            num_live_points=nested_num_live_points,
-            max_samples=nested_max_samples,
-            num_posterior_samples=nested_num_posterior_samples or num_samples,
-            **signal_nsm_kwargs,
-        )
-    else:
-        signal_init_strategy = None
-        signal_init_params = None
-        signal_chain_method = "parallel"
-        if map_initialization:
-            signal_map_result = find_multistart_map(
-                signal_likelihood,
-                latent_names=signal_latent_names,
-                fixed_params=extrinsics,
-                rng_key=jax.random.fold_in(signal_rng, 10_000),
-                latent_sigma=latent_sigma_signal,
-                log_amp_sigma=log_amp_sigma_signal,
-                num_starts=map_num_starts,
-                start_design="sobol",
-                log_amp_starts=(-2.0, 0.0, 2.0, 4.0, 6.0),
-                maxiter=map_maxiter,
-                num_refine_candidates=4,
-                refine_starts_per_candidate=3,
-                refine_scale=0.15,
-                basin_radius=0.35,
-                initial_values=signal_map_seeds,
-                **signal_nsm_kwargs,
-            )
-            _report_map_initialization("signal", signal_map_result)
-            (
-                signal_init_strategy,
-                signal_init_params,
-                signal_chain_method,
-            ) = _map_nuts_initialization(
-                signal_map_result,
-                (
-                    list(signal_latent_names)
-                    if amplitude_marginal
-                    else [*signal_latent_names, "log_amp"]
-                ),
-                num_chains,
-                chain_method=(
-                    "sequential"
-                    if is_blip_like(signal_model)
-                    else "vectorized"
-                ),
-            )
-        signal_result = run_numpyro_sampling(
-            signal_likelihood,
-            latent_names=signal_latent_names,
-            fixed_params=extrinsics,
-            rng_key=signal_rng,
-            latent_sigma=latent_sigma_signal,
-            log_amp_sigma=log_amp_sigma_signal,
-            num_warmup=num_warmup,
-            num_samples=num_samples,
-            num_chains=num_chains,
-            target_accept_prob=target_accept_prob,
-            max_tree_depth=max_tree_depth,
-            chain_method=signal_chain_method,
-            init_strategy=signal_init_strategy,
-            init_params=signal_init_params,
-            **signal_nsm_kwargs,
-        )
-        if amplitude_marginal:
-            # keep log_amp (and t_c when the time is marginalized too) for
-            # plots/railing checks: exact conditional draws given each latent
-            # sample. Without the t_c column every reconstruction would sit at
-            # t_c = 0, the pinned time the marginalization removes.
-            if time_marginal:
-                (
-                    signal_result.samples["t_c"],
-                    signal_result.samples["log_amp"],
-                ) = draw_conditional_time_and_log_amp(
-                    signal_likelihood,
-                    signal_result.samples,
-                    signal_latent_names,
-                    extrinsics,
-                    jax.random.fold_in(signal_rng, 999),
-                    log_amp_sigma=log_amp_sigma_signal,
-                    tc_half_width=tc_half_width,
-                    tc_centre=tc_centre_signal,
-                    noise_scale_marginal=noise_scale_marginal,
-                    nsm_a=nsm_a,
-                    nsm_b=nsm_b,
-                    nsm_per_detector=nsm_per_detector,
-                )
-            else:
-                signal_result.samples["log_amp"] = draw_conditional_log_amp(
-                    signal_likelihood,
-                    signal_result.samples,
-                    signal_latent_names,
-                    extrinsics,
-                    jax.random.fold_in(signal_rng, 999),
-                    log_amp_sigma=log_amp_sigma_signal,
-                    noise_scale_marginal=noise_scale_marginal,
-                    nsm_a=nsm_a,
-                    nsm_b=nsm_b,
-                    nsm_per_detector=nsm_per_detector,
-                )
-
+    signal_result = run_nested_sampling(
+        signal_likelihood,
+        latent_names=signal_latent_names,
+        fixed_params=extrinsics,
+        rng_key=signal_rng,
+        latent_sigma=latent_sigma_signal,
+        log_amp_sigma=log_amp_sigma_signal,
+        num_live_points=nested_num_live_points,
+        dlogz=nested_dlogz,
+        gradient_guided=nested_gradient_guided,
+        difficult_model=nested_difficult_model,
+        max_samples=nested_max_samples,
+        num_posterior_samples=nested_num_posterior_samples or num_samples,
+        **signal_nsm_kwargs,
+    )
     _report_effective_sample_sizes(
         "signal", signal_result.extra.get("samples_grouped")
     )
@@ -1319,8 +1074,6 @@ def run_bcr_posteriors(
             **{k: np.asarray(v) for k, v in signal_result.samples.items()},
         )
         _save_nuts_diagnostics(signal_dir, signal_result)
-        if signal_map_result is not None:
-            _save_map_initialization(signal_dir, signal_map_result)
         plot_posterior_predictive_from_samples(
             prepared.detectors,
             prepared.detector_data,
@@ -1333,95 +1086,25 @@ def run_bcr_posteriors(
             ci=ci,
             title_prefix="Signal",
         )
-    elif save_diagnostics and not use_nested:
-        _save_lightweight_nuts_diagnostics(signal_dir, signal_result)
-        if signal_map_result is not None:
-            (signal_dir / "map_initialization.json").write_text(
-                json.dumps(
-                    _brief_map_initialization_summary(signal_map_result),
-                    indent=2,
-                    sort_keys=True,
-                )
-                + "\n"
-            )
-
-    signal_conv_failure = None
-    if not use_nested:
-        results["nuts_diagnostics"]["signal"] = _nuts_diagnostics_summary(
-            signal_result
-        )
-        if signal_map_result is not None:
-            results["map_initialization"]["signal"] = (
-                _brief_map_initialization_summary(signal_map_result)
-            )
-        signal_conv_failure = _nuts_convergence_failure(
-            "signal", signal_result
-        )
 
     evidence_status: Dict[str, Dict[str, object]] = {}
-    if use_nested:
-        signal_logZ = signal_result.logZ
-        signal_logZ_err = signal_result.logZ_err
-        evidence_status["signal"] = {"method": "nested", "status": "ok"}
-    else:
-        signal_model_callable, _, _ = _build_numpyro_model(
-            signal_likelihood,
-            signal_latent_names,
-            latent_sigma_signal,
-            log_amp_sigma_signal,
-            extrinsics,
-            **signal_nsm_kwargs,
-        )
-        signal_fallback = lambda: _nested_evidence(
-            signal_likelihood,
-            signal_latent_names,
-            latent_sigma_signal,
-            log_amp_sigma_signal,
-            extrinsics,
-            jax.random.fold_in(signal_rng, 1000),
-            num_live_points=nested_num_live_points,
-            max_samples=nested_max_samples,
-            num_posterior_samples=nested_num_posterior_samples or num_samples,
-            **signal_nsm_kwargs,
-        )
-        if signal_conv_failure:
-            # unmixed or diverging chains: morphZ on those samples would be
-            # finite but wrong, so go straight to nested sampling, which
-            # integrates multimodal posteriors correctly.
-            print(
-                "[sampling] NUTS [signal] unconverged "
-                f"({signal_conv_failure}); computing lnZ by nested sampling."
-            )
-            signal_evidence = signal_fallback()
-        else:
-            signal_evidence = _compute_morphz_evidence(
-                signal_result.samples,
-                signal_result.extra.get("log_posterior"),
-                signal_latent_names,
-                not amplitude_marginal,
-                signal_model_callable,
-                extrinsics,
-                signal_dir if save_artifacts else base_outdir,
-                "signal",
-                fallback=signal_fallback,
-                log_amp_sigma=log_amp_sigma_signal,
-                verify_logz_threshold=verify_logz_threshold,
-            )
-        signal_logZ = signal_evidence.logZ
-        signal_logZ_err = signal_evidence.logZ_err
-        evidence_status["signal"] = {
-            "method": signal_evidence.method,
-            "status": signal_evidence.status,
-            "n_attempts": signal_evidence.n_attempts,
-            "nuts_convergence_failure": signal_conv_failure,
-        }
+    signal_logZ = signal_result.logZ
+    signal_logZ_err = signal_result.logZ_err
+    evidence_status["signal"] = {
+        "method": "nested", "status": "ok",
+        **signal_result.extra["nested_diagnostics"],
+    }
     results["signal"]["logZ"] = signal_logZ
     results["signal"]["logZ_err"] = signal_logZ_err
+    results["component_runtime_seconds"]["signal"] = (
+        time.perf_counter() - signal_started
+    )
 
     # Glitch per detector
     glitch_model_obj = resolve_model(glitch_model)
     results.setdefault("glitch_err", {})
     for det_index, det in enumerate(prepared.detectors, start=1):
+        glitch_started = time.perf_counter()
         glitch_waveform = StarccatoGlitchWaveform(
             model=glitch_model_obj,
             sample_rate=sample_rate,
@@ -1441,109 +1124,22 @@ def run_bcr_posteriors(
         )
 
         glitch_rng = jax.random.fold_in(rng_master, det_index)
-        glitch_map_result = None
-        if use_nested:
-            glitch_result = run_nested_sampling(
-                glitch_likelihood,
-                latent_names=glitch_latent_names,
-                fixed_params={},
-                rng_key=glitch_rng,
-                latent_sigma=latent_sigma_glitch,
-                log_amp_sigma=log_amp_sigma_glitch,
-                num_live_points=nested_num_live_points,
-                max_samples=nested_max_samples,
-                num_posterior_samples=nested_num_posterior_samples
-                or num_samples,
-                **nsm_kwargs,
-            )
-        else:
-            glitch_init_strategy = None
-            glitch_init_params = None
-            glitch_chain_method = "parallel"
-            if map_initialization:
-                glitch_map_result = find_multistart_map(
-                    glitch_likelihood,
-                    latent_names=glitch_latent_names,
-                    fixed_params={},
-                    rng_key=jax.random.fold_in(glitch_rng, 10_000),
-                    latent_sigma=latent_sigma_glitch,
-                    log_amp_sigma=log_amp_sigma_glitch,
-                    num_starts=map_num_starts,
-                    start_design="sobol",
-                    log_amp_starts=(-2.0, 0.0, 2.0, 4.0, 6.0),
-                    maxiter=map_maxiter,
-                    num_refine_candidates=4,
-                    refine_starts_per_candidate=3,
-                    refine_scale=0.15,
-                    basin_radius=0.35,
-                    **nsm_kwargs,
-                )
-                _report_map_initialization(
-                    f"glitch {det.name}", glitch_map_result
-                )
-                (
-                    glitch_init_strategy,
-                    glitch_init_params,
-                    glitch_chain_method,
-                ) = _map_nuts_initialization(
-                    glitch_map_result,
-                    (
-                        list(glitch_latent_names)
-                        if amplitude_marginal
-                        else [*glitch_latent_names, "log_amp"]
-                    ),
-                    num_chains,
-                    chain_method="sequential",
-                )
-            glitch_result = run_numpyro_sampling(
-                glitch_likelihood,
-                latent_names=glitch_latent_names,
-                fixed_params={},
-                rng_key=glitch_rng,
-                latent_sigma=latent_sigma_glitch,
-                log_amp_sigma=log_amp_sigma_glitch,
-                num_warmup=num_warmup,
-                num_samples=num_samples,
-                num_chains=num_chains,
-                target_accept_prob=target_accept_prob,
-                max_tree_depth=max_tree_depth,
-                chain_method=glitch_chain_method,
-                init_strategy=glitch_init_strategy,
-                init_params=glitch_init_params,
-                **nsm_kwargs,
-            )
-            if amplitude_marginal:
-                if time_marginal:
-                    (
-                        glitch_result.samples["t_c"],
-                        glitch_result.samples["log_amp"],
-                    ) = draw_conditional_time_and_log_amp(
-                        glitch_likelihood,
-                        glitch_result.samples,
-                        glitch_latent_names,
-                        {},
-                        jax.random.fold_in(glitch_rng, 999),
-                        log_amp_sigma=log_amp_sigma_glitch,
-                        tc_half_width=tc_half_width,
-                        noise_scale_marginal=noise_scale_marginal,
-                        nsm_a=nsm_a,
-                        nsm_b=nsm_b,
-                        nsm_per_detector=nsm_per_detector,
-                    )
-                else:
-                    glitch_result.samples["log_amp"] = draw_conditional_log_amp(
-                        glitch_likelihood,
-                        glitch_result.samples,
-                        glitch_latent_names,
-                        {},
-                        jax.random.fold_in(glitch_rng, 999),
-                        log_amp_sigma=log_amp_sigma_glitch,
-                        noise_scale_marginal=noise_scale_marginal,
-                        nsm_a=nsm_a,
-                        nsm_b=nsm_b,
-                        nsm_per_detector=nsm_per_detector,
-                    )
-
+        glitch_result = run_nested_sampling(
+            glitch_likelihood,
+            latent_names=glitch_latent_names,
+            fixed_params={},
+            rng_key=glitch_rng,
+            latent_sigma=latent_sigma_glitch,
+            log_amp_sigma=log_amp_sigma_glitch,
+            num_live_points=nested_num_live_points,
+            dlogz=nested_dlogz,
+            gradient_guided=nested_gradient_guided,
+            difficult_model=nested_difficult_model,
+            max_samples=nested_max_samples,
+            num_posterior_samples=nested_num_posterior_samples
+            or num_samples,
+            **nsm_kwargs,
+        )
         _report_effective_sample_sizes(
             f"glitch {det.name}", glitch_result.extra.get("samples_grouped")
         )
@@ -1556,8 +1152,6 @@ def run_bcr_posteriors(
                 **{k: np.asarray(v) for k, v in glitch_result.samples.items()},
             )
             _save_nuts_diagnostics(glitch_dir, glitch_result)
-            if glitch_map_result is not None:
-                _save_map_initialization(glitch_dir, glitch_map_result)
             plot_posterior_predictive_from_samples(
                 [det_glitch],
                 {det.name: prepared.detector_data[det.name]},
@@ -1570,90 +1164,19 @@ def run_bcr_posteriors(
                 ci=ci,
                 title_prefix=f"Glitch {det.name}",
             )
-        elif save_diagnostics and not use_nested:
-            _save_lightweight_nuts_diagnostics(glitch_dir, glitch_result)
-            if glitch_map_result is not None:
-                (glitch_dir / "map_initialization.json").write_text(
-                    json.dumps(
-                        _brief_map_initialization_summary(glitch_map_result),
-                        indent=2,
-                        sort_keys=True,
-                    )
-                    + "\n"
-                )
 
-        glitch_conv_failure = None
-        if not use_nested:
-            results["nuts_diagnostics"][f"glitch_{det.name}"] = (
-                _nuts_diagnostics_summary(glitch_result)
-            )
-            if glitch_map_result is not None:
-                results["map_initialization"][f"glitch_{det.name}"] = (
-                    _brief_map_initialization_summary(glitch_map_result)
-                )
-            glitch_conv_failure = _nuts_convergence_failure(
-                f"glitch {det.name}", glitch_result
-            )
-
-        if use_nested:
-            glitch_logZ = glitch_result.logZ
-            glitch_logZ_err = glitch_result.logZ_err
-            evidence_status[f"glitch_{det.name}"] = {
-                "method": "nested",
-                "status": "ok",
-            }
-        else:
-            glitch_model_callable, _, _ = _build_numpyro_model(
-                glitch_likelihood,
-                glitch_latent_names,
-                latent_sigma_glitch,
-                log_amp_sigma_glitch,
-                {},
-                **nsm_kwargs,
-            )
-            glitch_fallback = lambda: _nested_evidence(
-                glitch_likelihood,
-                glitch_latent_names,
-                latent_sigma_glitch,
-                log_amp_sigma_glitch,
-                {},
-                jax.random.fold_in(glitch_rng, 1000),
-                num_live_points=nested_num_live_points,
-                max_samples=nested_max_samples,
-                num_posterior_samples=nested_num_posterior_samples
-                or num_samples,
-                **nsm_kwargs,
-            )
-            if glitch_conv_failure:
-                print(
-                    f"[sampling] NUTS [glitch {det.name}] unconverged "
-                    f"({glitch_conv_failure}); computing lnZ by nested sampling."
-                )
-                glitch_evidence = glitch_fallback()
-            else:
-                glitch_evidence = _compute_morphz_evidence(
-                    glitch_result.samples,
-                    glitch_result.extra.get("log_posterior"),
-                    glitch_latent_names,
-                    not amplitude_marginal,
-                    glitch_model_callable,
-                    {},
-                    glitch_dir if save_artifacts else base_outdir,
-                    f"glitch_{det.name.lower()}",
-                    fallback=glitch_fallback,
-                    log_amp_sigma=log_amp_sigma_glitch,
-                    verify_logz_threshold=verify_logz_threshold,
-                )
-            glitch_logZ = glitch_evidence.logZ
-            glitch_logZ_err = glitch_evidence.logZ_err
-            evidence_status[f"glitch_{det.name}"] = {
-                "method": glitch_evidence.method,
-                "status": glitch_evidence.status,
-                "n_attempts": glitch_evidence.n_attempts,
-                "nuts_convergence_failure": glitch_conv_failure,
-            }
+        glitch_logZ = glitch_result.logZ
+        glitch_logZ_err = glitch_result.logZ_err
+        evidence_status[f"glitch_{det.name}"] = {
+            "method": "nested",
+            "status": "ok",
+            **glitch_result.extra["nested_diagnostics"],
+        }
         results["glitch"][det.name] = glitch_logZ
         results["glitch_err"][det.name] = glitch_logZ_err
+        results["component_runtime_seconds"]["glitch"][det.name] = (
+            time.perf_counter() - glitch_started
+        )
 
     # Noise evidences
     for det in prepared.detectors:
@@ -1682,6 +1205,9 @@ def run_bcr_posteriors(
     results["evidence_status"] = evidence_status
     results["evidence_failures"] = n_failed
     results["evidence_fallbacks"] = n_fallback
+    results["component_runtime_seconds"]["total"] = (
+        time.perf_counter() - analysis_started
+    )
     if n_failed:
         print(
             f"[evidence] WARNING: {n_failed} evidence term(s) failed; BCR may be NaN."
@@ -1698,12 +1224,15 @@ def run_bcr_posteriors(
             "bcr": results["bcr"],
             "alpha": alpha,
             "beta": beta,
-            "lnz_method": lnz_method,
+            "lnz_method": "nested",
             "evidence_status": evidence_status,
             "evidence_failures": n_failed,
             "evidence_fallbacks": n_fallback,
             "nuts_diagnostics": results.get("nuts_diagnostics", {}),
             "map_initialization": results.get("map_initialization", {}),
+            "component_runtime_seconds": results.get(
+                "component_runtime_seconds", {}
+            ),
         }
         _write_summary_json(base_outdir, summary)
 

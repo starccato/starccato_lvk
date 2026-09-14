@@ -1,5 +1,11 @@
 # starccato_lvk
 
+**For a small end-to-end example, open [burst_evidence_demo.ipynb](examples/burst_evidence_demo.ipynb) and Run All.**
+The single notebook embeds training arrays and nine prepared real-data cases,
+fits PCA surrogates, computes fresh lnZ/lnBCR, and plots ROC curves on a CPU.
+No repository installation or cluster access is required. The general CLI
+examples below are a separate workflow.
+
 Tools to help work with LVK data. The project covers two primary workflows:
 
 1. **Data acquisition** – fetching GWOSC/OzSTAR strain segments and preparing analysis-ready chunks/PSDs.

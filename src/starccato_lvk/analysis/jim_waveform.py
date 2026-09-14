@@ -59,10 +59,27 @@ class StarccatoJimWaveform(Waveform):
         values = [params[name] for name in self.latent_names]
         return jnp.asarray(values, dtype=jnp.float32)[None, :]
 
-    def _time_domain_waveform(self, params: Dict[str, float]) -> jnp.ndarray:
-        """Return time-domain waveform scaled by extrinsic amplitude terms."""
+    def core_waveform(self, params: Dict[str, float]) -> jnp.ndarray:
+        """The template's own samples, before padding to the segment length.
+
+        The compact-support likelihood works with these directly, so this is
+        the single definition of the scaled template and
+        ``_time_domain_waveform`` is padding and windowing applied to it.
+        """
         latents = self._latent_vector(params)
         waveform = self.model.generate(z=latents)[0].astype(jnp.float64)
+        distance = params.get("luminosity_distance", self.reference_distance)
+        log_amp = params.get("log_amp", 0.0)
+        amp_scale = (
+            jnp.exp(log_amp)
+            * self.strain_scale
+            * (self.reference_distance / distance)
+        )
+        return waveform * amp_scale
+
+    def _time_domain_waveform(self, params: Dict[str, float]) -> jnp.ndarray:
+        """Return time-domain waveform scaled by extrinsic amplitude terms."""
+        waveform = self.core_waveform(params)
 
         if waveform.shape[0] > self.num_samples:
             waveform = waveform[: self.num_samples]
@@ -71,12 +88,6 @@ class StarccatoJimWaveform(Waveform):
             pad_left = pad_total // 2
             pad_right = pad_total - pad_left
             waveform = jnp.pad(waveform, (pad_left, pad_right))
-
-        distance = params.get("luminosity_distance", self.reference_distance)
-        log_amp = params.get("log_amp", 0.0)
-        intrinsic_amp = jnp.exp(log_amp)
-        amp_scale = intrinsic_amp * self.strain_scale * (self.reference_distance / distance)
-        waveform = waveform * amp_scale
 
         if self._window_jnp is not None:
             waveform = waveform * self._window_jnp
@@ -135,6 +146,7 @@ class StarccatoGlitchWaveform(Waveform):
     latent_names: List[str] = field(init=False)
     latent_dim: int = field(init=False)
     num_samples: int = field(init=False)
+    original_num_samples: int = field(init=False)
     dt: float = field(init=False)
     _window_jnp: Optional[jnp.ndarray] = field(init=False, default=None)
 
@@ -144,7 +156,8 @@ class StarccatoGlitchWaveform(Waveform):
         self.dt = 1.0 / float(self.sample_rate)
         zero_latent = jnp.zeros((1, self.latent_dim), dtype=jnp.float32)
         test_waveform = self.model.generate(z=zero_latent, rng=jax.random.PRNGKey(0))[0]
-        self.num_samples = int(test_waveform.shape[0])
+        self.original_num_samples = int(test_waveform.shape[0])
+        self.num_samples = self.original_num_samples
         if self.window is not None:
             window_np = _to_ndarray64(self.window)
             self.num_samples = int(window_np.shape[0])
@@ -154,9 +167,15 @@ class StarccatoGlitchWaveform(Waveform):
         values = [params[name] for name in self.latent_names]
         return jnp.asarray(values, dtype=jnp.float32)[None, :]
 
-    def _time_domain_waveform(self, params: Dict[str, float]) -> jnp.ndarray:
+    def core_waveform(self, params: Dict[str, float]) -> jnp.ndarray:
+        """The template's own samples, before padding to the segment length."""
         latents = self._latent_vector(params)
         waveform = self.model.generate(z=latents)[0].astype(jnp.float64)
+        log_amp = params.get("log_amp", 0.0)
+        return waveform * jnp.exp(log_amp) * self.strain_scale
+
+    def _time_domain_waveform(self, params: Dict[str, float]) -> jnp.ndarray:
+        waveform = self.core_waveform(params)
 
         if waveform.shape[0] > self.num_samples:
             waveform = waveform[: self.num_samples]
@@ -165,9 +184,6 @@ class StarccatoGlitchWaveform(Waveform):
             pad_left = pad_total // 2
             pad_right = pad_total - pad_left
             waveform = jnp.pad(waveform, (pad_left, pad_right))
-
-        log_amp = params.get("log_amp", 0.0)
-        waveform = waveform * jnp.exp(log_amp) * self.strain_scale
 
         if self._window_jnp is not None:
             waveform = waveform * self._window_jnp

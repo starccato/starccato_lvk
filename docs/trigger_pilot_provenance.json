@@ -1,0 +1,18 @@
+{
+  "packages": {
+    "jax": "0.11.0",
+    "jaxns": "2.6.9",
+    "numpyro": "0.21.0",
+    "numpy": "2.5.1",
+    "scipy": "1.18.0"
+  },
+  "platform": "macOS-26.5.1-arm64-arm-64bit",
+  "source_sha256": {
+    "studies/coordinate_slice_check.py": "90029f8c2063648f4efecb06ca1bba4f6ed998b0a0602bd1a0af14523121e5bf",
+    "studies/covariance_slice_sampler.py": "6e83c41ec4ebcd3f5f99372d8f632538258316bc504569d4b2d9be2cb9284b47",
+    "studies/check_trigger_repeatability.py": "2d41d60183dbc42578bc3d9cfe96164a22798c9682644b3a75ad256dd2edd9ca",
+    "studies/integration_diagnosis.py": "5e39e75b84d4e60958b1859273b3ef6d66f4cb798d45d7e5311c762d68a56d73",
+    "src/starccato_lvk/analysis/jim_likelihood.py": "5f992cc7c34b47aa948b3a8d57e67dc304610a7c16459aa37e967fcc940774c8"
+  },
+  "note": "Post-run source snapshot. Scripts were formatted during execution; coordinate run predates strategy CLI selector. Experimental private API only. Model provenance is recorded separately in docs/nested_model_provenance.json."
+}

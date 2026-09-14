@@ -108,6 +108,14 @@ def load_run(outdir: Path) -> Optional[Dict[str, dict]]:
         rows = [json.loads(Path(f).read_text()) for f in files]
     if not rows:
         return None
+    rows = [
+        row
+        for row in rows
+        if row.get("analysis_valid") is not False
+        and np.isfinite(float(row.get("log_odds", np.nan)))
+    ]
+    if not rows:
+        return None
     # Optional reweighted-SNR baseline (chisq_baseline.py): new_snr keyed by
     # (cls, index) so it aligns to the SAME events as the odds -- events analysed
     # for odds but not baseline (or vice versa) get NaN and drop from newSNR AUCs.

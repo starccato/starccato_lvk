@@ -207,7 +207,6 @@ def analyse_manifest(manifest, outdir, sampler, arms=ARMS) -> None:
                     rng_seed=rng_seed,
                     save_artifacts=False,
                     save_diagnostics=True,
-                    lnz_method="morph",
                     **sampler,
                 )
                 gl = r.get("glitch", {})

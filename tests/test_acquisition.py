@@ -1,5 +1,6 @@
 from starccato_lvk.acquisition.io.strain_loader import (
     ANALYSIS_DURATION,
+    StrainDataUnavailable,
     strain_loader,
     load_analysis_bundle,
     load_analysis_chunk_and_psd,
@@ -140,5 +141,29 @@ def test_nonfinite_inference_strain_is_rejected(bad_region):
             values[np.argmin(np.abs(times - (trigger - 3.0)))] = np.nan
         return TimeSeries(values, times=times)
 
-    with pytest.raises(ValueError, match=rf"{bad_region} strain contains 1 non-finite"):
+    with pytest.raises(
+        StrainDataUnavailable,
+        match=rf"{bad_region} strain contains 1 non-finite",
+    ):
         load_analysis_chunk_and_psd(trigger, data_fetcher=fetch)
+
+
+@pytest.mark.parametrize('remote_error, expected', [
+    (TimeoutError('remote read timed out'), 'StrainFetchFailed'),
+    (FileNotFoundError('remote interval absent'), 'StrainDataUnavailable'),
+])
+def test_remote_failure_does_not_inherit_local_missing_classification(monkeypatch, remote_error, expected):
+    import importlib
+    loader = importlib.import_module('starccato_lvk.acquisition.io.strain_loader')
+
+    def local(*args):
+        raise FileNotFoundError('no local mirror')
+
+    def remote(*args):
+        raise ExceptionGroup('backend failed', [remote_error])
+
+    monkeypatch.setattr(loader, '_local_data_fetcher', lambda detector: local)
+    monkeypatch.setattr(loader, '_remote_data_fetcher', lambda detector: remote)
+    with pytest.raises(loader.StrainFetchFailed) as caught:
+        loader.load_strain_segment(100, 170, detector='H1', require_cat3=False)
+    assert type(caught.value).__name__ == expected

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 import jax
 import jax.numpy as jnp
@@ -8,6 +9,7 @@ import numpy as np
 import pytest
 
 from starccato_lvk.analysis import jim_likelihood
+from starccato_lvk.jimgw.core.single_event.likelihood import _analysis_band
 from starccato_lvk.analysis import main as analysis_main
 
 
@@ -322,12 +324,14 @@ def test_require_nuts_convergence_divergence_fraction():
 
 
 def test_high_level_nuts_workflows_require_two_chains(tmp_path):
+    """Only the NUTS entry point still has chains to require.
+
+    run_bcr_posteriors integrates by nested sampling, which has no chains.
+    """
     with pytest.raises(ValueError, match="at least two chains"):
         analysis_main.run_starccato_analysis(
             ["L1"], str(tmp_path), num_chains=1
         )
-    with pytest.raises(ValueError, match="at least two chains"):
-        analysis_main.run_bcr_posteriors(["L1"], str(tmp_path), num_chains=1)
 
 
 # --------------------------------------------------------------------------
@@ -376,6 +380,7 @@ class _ToyLikelihood:
         self.frequencies = freqs
         self.trigger_time = 0.0
         self.gmst = 0.0
+        self.bands = [_analysis_band(det) for det in self.detectors]
         self._template = jnp.asarray(np.fft.rfft(
             np.exp(-0.5 * (t / 0.004) ** 2) * np.cos(2 * np.pi * 60.0 * t)
         ))
@@ -545,8 +550,9 @@ def test_time_marginal_matches_brute_force_double_sum():
     assert np.isclose(got, expected, rtol=1e-9, atol=1e-7)
 
 
-def test_time_marginal_leaves_the_amplitude_only_path_unchanged():
-    """Regression: the existing marginalize_amplitude result must not move."""
+def test_time_marginal_leaves_the_amplitude_only_path_unchanged(monkeypatch):
+    """The legacy uniform-grid option reproduces its original integral."""
+    monkeypatch.setattr(jim_likelihood, "_AMP_QUAD_MODE", "uniform")
     import numpyro.distributions as dist
     from scipy.special import logsumexp
 
@@ -591,3 +597,246 @@ def test_time_marginal_rejects_sampled_sky():
             like, ["z_0"], 1.0, 5.0, {},
             marginalize_amplitude=True, marginalize_time=True, sample_sky=True,
         )
+
+
+class _StubDetector:
+    """Minimal detector: a frequency-independent response and a time shift."""
+
+    name = "T1"
+
+    def __init__(self, frequencies, fd_data, psd):
+        self.sliced_frequencies = frequencies
+        self.sliced_fd_data = fd_data
+        self.sliced_psd = psd
+
+    def fd_response(self, frequency, h_sky, params):
+        projected = 0.7 * h_sky["p"] + 0.3 * h_sky["c"]
+        return projected * jnp.exp(-2j * jnp.pi * frequency * params["t_c"])
+
+
+def test_compact_projection_matches_the_frequency_domain_sum():
+    """The compact form is an exact rearrangement, not an approximation.
+
+    Checked against an explicit band sum in float64 rather than against the
+    other FFT path, so a shared convention error cannot hide.
+    """
+    rng = np.random.default_rng(7)
+    n_time, core_length, dt = 256, 32, 1.0 / 256
+    n_freq = n_time // 2 + 1
+    df = 1.0 / (n_time * dt)
+    freqs = np.arange(n_freq) * df
+
+    psd = np.full(n_freq, np.inf)
+    band = (freqs >= 20.0) & (freqs <= 90.0)
+    psd[band] = np.abs(rng.normal(size=band.sum())) + 0.5
+    data = rng.normal(size=n_time)
+    fd_data = np.fft.rfft(data) * dt
+
+    core = rng.normal(size=core_length)
+    core_start = (n_time - core_length) // 2
+    padded = np.zeros(n_time)
+    padded[core_start : core_start + core_length] = core
+    fd_template = np.fft.rfft(padded) * dt
+
+    antenna, delay = 0.37, 0.0031
+    lags = np.array([0, 3, -5, 11])
+    projection = jim_likelihood.CompactProjection(
+        frequencies=freqs, fd_data=fd_data, psd=psd, n_time=n_time,
+        core_start=core_start, core_length=core_length, lags=lags,
+        antenna=antenna, delay=delay, dt=dt,
+    )
+    b, c = projection.coefficients(jnp.asarray(core))
+
+    projected = antenna * fd_template * np.exp(-2j * np.pi * freqs * delay)
+    for index, lag in enumerate(lags):
+        expected = 4.0 * df * np.real(
+            np.sum(
+                np.conj(projected[band]) * fd_data[band] / psd[band]
+                * np.exp(2j * np.pi * freqs[band] * lag * dt)
+            )
+        )
+        assert float(b[index]) == pytest.approx(expected, rel=1e-10)
+
+    expected_c = 4.0 * df * np.sum(np.abs(projected[band]) ** 2 / psd[band])
+    assert float(c) == pytest.approx(expected_c, rel=1e-10)
+
+
+def test_compact_projections_decline_when_their_preconditions_fail():
+    """It must fall back rather than silently use a delay it cannot know."""
+    class _Waveform:
+        original_num_samples = 32
+        num_samples = 256
+        dt = 1.0 / 256
+        _window_jnp = None
+
+    like = _ToyLikelihood()
+    waveform = _Waveform()
+
+    # a responding detector with no fixed sky in params
+    assert jim_likelihood._compact_projections(
+        like, {"trigger_time": 0.0, "gmst": 0.0}, np.array([0]),
+        waveform.num_samples, waveform
+    ) is None
+
+    # a template that fills the segment leaves nothing compact to exploit
+    class _Full(_Waveform):
+        original_num_samples = 999
+    assert jim_likelihood._compact_projections(
+        like, {}, np.array([0]), 256, _Full()
+    ) is None
+
+
+@pytest.mark.parametrize("psi", [0.0, 0.13, 0.7, 1.8, np.pi])
+def test_polarization_rotation_matches_real_detector_response(psi):
+    from starccato_lvk.jimgw.core.single_event.detector import get_H1, get_L1
+    for detector in (get_H1(), get_L1()):
+        f0 = detector.antenna_pattern(1.2, -.4, 0., 2.)["p"]
+        f45 = detector.antenna_pattern(1.2, -.4, np.pi / 4, 2.)["p"]
+        expected = detector.antenna_pattern(1.2, -.4, psi, 2.)["p"]
+        assert float(f0 * np.cos(2*psi) + f45 * np.sin(2*psi)) == pytest.approx(float(expected), abs=1e-12)
+
+
+def test_sampled_polarization_compact_path_matches_direct_frequency_sum():
+    from types import SimpleNamespace
+    n, dt = 256, 1 / 256
+    frequencies = jnp.arange(n // 2 + 1)
+    rng = np.random.default_rng(14)
+    class Waveform:
+        original_num_samples = 32
+        num_samples = n
+        _window_jnp = None
+        def __init__(self):
+            self.dt = dt
+            self.core = jnp.asarray(rng.normal(size=32))
+        def core_waveform(self, params):
+            return self.core * jnp.exp(params.get("log_amp", 0.))
+        def __call__(self, freqs, params):
+            h = jnp.fft.rfft(jnp.pad(self.core_waveform(params), (112, 112))) * dt
+            return {"p": h, "c": jnp.zeros_like(h)}
+    class Detector(_ToyDetector):
+        epoch = 0.
+        def antenna_pattern(self, ra, dec, psi, gmst):
+            return {"p": .31*jnp.cos(2*psi) - .48*jnp.sin(2*psi)}
+        def delay_from_geocenter(self, ra, dec, gmst):
+            return .0037
+        def fd_response(self, freqs, h_sky, params):
+            return self.antenna_pattern(0, 0, params["psi"], 0)["p"] * h_sky["p"] * jnp.exp(-2j*jnp.pi*freqs*(params["t_c"]+.0037))
+    psd = jnp.where((frequencies >= 20) & (frequencies <= 100), 1., jnp.inf)
+    det = Detector(frequencies, psd, jnp.asarray(np.fft.rfft(rng.normal(size=n))*dt))
+    like = SimpleNamespace(detectors=[det], bands=[_analysis_band(det)], waveform=Waveform(), frequencies=frequencies, trigger_time=0., gmst=0.)
+    fixed = {"ra": 0., "dec": 0., "psi": .4, "gmst": 0., "trigger_time": 0.}
+    keep = np.array([0, 1, 254, 255])
+    fn = jim_likelihood._coefficient_fn(like, fixed, keep, n, 1., False, True)
+    for psi in [0., .3, .7854, 2., np.pi]:
+        params = {**fixed, "psi": psi}
+        got = fn(params)[0]
+        expected = jim_likelihood._amplitude_time_coefficients(like, params, keep, n, 1.)[0]
+        np.testing.assert_allclose(got[0], expected[0], rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(got[1], expected[1], rtol=1e-11, atol=1e-12)
+
+
+def test_known_sky_polarization_is_sampled_under_normalized_uniform_prior():
+    import numpyro
+    like = _ToyLikelihood()
+    model, _, _ = jim_likelihood._build_numpyro_model(
+        like, ["z_0"], 1., 5., {"psi": .7},
+        sample_polarization=True, marginalize_amplitude=True,
+        marginalize_time=True, tc_half_width=.05,
+    )
+    trace = numpyro.handlers.trace(numpyro.handlers.seed(model, 19)).get_trace()
+    assert trace["psi"]["type"] == "sample"
+    assert float(trace["psi"]["fn"].low) == 0.
+    assert float(trace["psi"]["fn"].high) == pytest.approx(np.pi)
+    assert float(trace["psi"]["fn"].log_prob(.2)) == pytest.approx(-np.log(np.pi))
+    assert "u_sky" not in trace
+    assert "t_c" not in trace
+
+
+def test_continuous_time_uses_same_centered_uniform_prior():
+    import numpyro
+    like = _ToyLikelihood()
+    model, _, _ = jim_likelihood._build_numpyro_model(
+        like, ["z_0"], 1., 5., {}, sample_time=True,
+        marginalize_amplitude=True, tc_half_width=.01, tc_centre=-.007,
+    )
+    trace = numpyro.handlers.trace(numpyro.handlers.seed(model, 2)).get_trace()
+    prior = trace["t_c"]["fn"]
+    assert float(prior.low) == pytest.approx(-.017)
+    assert float(prior.high) == pytest.approx(.003)
+    assert float(prior.log_prob(-.007)) == pytest.approx(-np.log(.02))
+
+
+def test_detector_local_glitch_has_continuous_time_shift():
+    from types import SimpleNamespace
+    detector = analysis_main._clone_no_response_detector(SimpleNamespace())
+    f = jnp.asarray([300., 500., 800.])
+    h = jnp.asarray([1.+2j, 2.-1j, 3.+1j])
+    tc = .000031
+    got = detector.fd_response(f, {"p": h}, {"t_c": tc})
+    np.testing.assert_allclose(got, h * np.exp(-2j*np.pi*np.asarray(f)*tc), rtol=1e-12)
+    np.testing.assert_array_equal(detector.fd_response(f, {"p": h}, {}), h)
+
+
+def test_time_cannot_be_integrated_twice():
+    with pytest.raises(ValueError, match="sample_time"):
+        jim_likelihood._build_numpyro_model(
+            _ToyLikelihood(), ["z_0"], 1., 5., {}, sample_time=True,
+            marginalize_time=True, marginalize_amplitude=True,
+        )
+
+
+def test_continuous_time_integrand_matches_grid_at_its_nodes():
+    """The two time treatments integrate the same likelihood and priors."""
+    from scipy.special import logsumexp
+    like = _ToyLikelihood()
+    half = .05
+    fixed = {"t_c": 0.}
+    grid, _, _ = jim_likelihood._build_numpyro_model(
+        like, ["z_0"], 1., 5., fixed,
+        marginalize_amplitude=True, marginalize_time=True, tc_half_width=half,
+    )
+    continuous, _, _ = jim_likelihood._build_numpyro_model(
+        like, ["z_0"], 1., 5., fixed,
+        marginalize_amplitude=True, sample_time=True, tc_half_width=half,
+    )
+    _, _, _, times = jim_likelihood._time_grid(like, half)
+    log_grid = jim_likelihood.build_log_density_fn(grid, {})
+    log_continuous = jim_likelihood.build_log_density_fn(continuous, {})
+    values = jax.vmap(lambda t: log_continuous({"z_0": .4, "t_c": t}))(jnp.asarray(times))
+    # Remove the continuous density's time-prior factor before taking the
+    # discrete uniform average used by the legacy grid.
+    got = logsumexp(np.asarray(values) + np.log(2*half)) - np.log(len(times))
+    assert got == pytest.approx(float(log_grid({"z_0": .4})), abs=1e-7)
+
+
+@pytest.mark.parametrize("tc", [0., .012, .012031])
+def test_direct_amplitude_coefficients_match_likelihood_at_continuous_time(tc):
+    like = _ToyLikelihood()
+    coefficients = jim_likelihood._direct_amplitude_coefficients(like, {"t_c": tc})
+    b = sum(float(term[0]) for term in coefficients)
+    c = sum(float(term[1]) for term in coefficients)
+    for amplitude in [.01, .4, 1., 7.]:
+        reference = float(like.evaluate({"t_c": tc, "log_amp": np.log(amplitude)}, None))
+        assert amplitude*b - .5*amplitude**2*c == pytest.approx(reference, rel=1e-10, abs=1e-7)
+
+
+@pytest.mark.parametrize("time", [-.009713, -.000031, 0., .000031, .009827])
+def test_continuous_compact_projection_matches_fractional_fourier_shift(time):
+    rng = np.random.default_rng(72)
+    n, length, dt = 256, 32, 1/256
+    freq = np.fft.rfftfreq(n, dt)
+    psd = np.where((freq >= 20) & (freq <= 100), 1., np.inf)
+    data = np.fft.rfft(rng.normal(size=n))*dt
+    core = rng.normal(size=length)
+    h = np.fft.rfft(np.pad(core, (112, 112)))*dt
+    projection = jim_likelihood.CompactProjection(
+        frequencies=freq, fd_data=data, psd=psd, n_time=n,
+        core_start=112, core_length=length, lags=np.array([0]),
+        antenna=.37, delay=.0031, dt=dt, continuous_oversample=32,
+    )
+    b, c = projection.continuous_coefficients(jnp.asarray(core), time)
+    shifted = .37*h*np.exp(-2j*np.pi*freq*(.0031+time))
+    expected_b = 4*np.real(np.sum(np.conj(shifted)*data/psd))
+    expected_c = 4*np.sum(np.abs(shifted)**2/psd)
+    assert float(b) == pytest.approx(expected_b, abs=1e-8)
+    assert float(c) == pytest.approx(expected_c, rel=1e-12)

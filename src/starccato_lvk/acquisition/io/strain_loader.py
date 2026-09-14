@@ -237,7 +237,7 @@ def _exception_tree(exc: BaseException):
             pending.append(current.__context__)
 
 
-def _is_confirmed_missing_data(exc: BaseException) -> bool:
+def _is_confirmed_missing_data(exc: BaseException, *, local_error=None) -> bool:
     """Recognise only definitive remote "not found" responses.
 
     GWpy wraps backend errors in an exception group, so inspect every nested
@@ -245,6 +245,10 @@ def _is_confirmed_missing_data(exc: BaseException) -> bool:
     result: marking it terminal would hide a recoverable service outage.
     """
     for item in _exception_tree(exc):
+        # A failed mirror lookup remains in the remote exception's context.
+        # It says nothing about whether the public data exist remotely.
+        if item is local_error:
+            continue
         if isinstance(item, FileNotFoundError):
             return True
         response = getattr(item, "response", None)
@@ -306,7 +310,7 @@ def load_strain_segment(
                     )
                 return remote_fetch(gps_start, gps_end)
             except Exception as fetch_err:
-                if _is_confirmed_missing_data(fetch_err):
+                if _is_confirmed_missing_data(fetch_err, local_error=err):
                     raise StrainDataUnavailable(
                         f"No GWOSC strain data for {det} covering "
                         f"GPS {gps_start}-{gps_end}."

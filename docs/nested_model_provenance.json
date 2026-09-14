@@ -1,0 +1,15 @@
+{
+  "ccsne": {
+    "path": "/Users/avi/Documents/projects/starccato_jax/starccato_jax/src/starccato_jax/data/default_weights/ccsne/model.h5",
+    "sha256": "edf65676b43f0b015dfff4a5613b9189b1f2bc19159e0a599d5db5595abea0be"
+  },
+  "blip_o3_pca8": {
+    "path": "/Users/avi/Documents/projects/starccato_jax/starccato_jax/src/starccato_jax/data/default_weights/blip_o3_pca8/model.h5",
+    "sha256": "b8b70912267e4853eea5dbda974bbdcb70b89474d6b87d651d8ecf872ddb75f5"
+  },
+  "runtime_context": {
+    "starccato_jax_distribution_version": "0.4.1.dev2+g01353e164.d20260822",
+    "waveform_module": "/Users/avi/Documents/projects/starccato_jax/starccato_jax/src/starccato_jax/waveforms.py",
+    "note": "Editable source imports the explicit O3 PCA8 default; distribution metadata predates the current source. Observed during the local audit, not a released-environment validation."
+  }
+}

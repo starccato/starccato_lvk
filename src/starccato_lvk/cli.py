@@ -24,10 +24,12 @@ from pathlib import Path
 from typing import Sequence
 
 import click
-from starccato_jax.waveforms import MODELS
+from starccato_jax.waveforms import MODELS, REGISTERED_MODELS
 
 from .analysis.main import run_starccato_analysis, run_bcr_posteriors
 from .acquisition.main import cli_collect_lvk_data, cli_get_analysis_data
+
+REGISTERED_MODEL_HELP = "/".join(REGISTERED_MODELS)
 
 
 @click.group()
@@ -135,8 +137,8 @@ def acquire_batch(num_samples, outdir):
     multiple=True,
     help=(
         "Model(s) to analyse: a registered name "
-        f"({'/'.join(MODELS)}) or the output directory of a locally trained "
-        "decoder (e.g. .../out_blip_v2). Defaults to all registered models."
+        f"({REGISTERED_MODEL_HELP}) or the output directory of a locally "
+        "trained decoder (e.g. .../out_blip_v2). Defaults to ccsne and blip."
     ),
 )
 @click.option(
@@ -329,7 +331,8 @@ def run_command(
     default="ccsne",
     show_default=True,
     help=(
-        f"Signal decoder: a registered name ({'/'.join(MODELS)}) or a trained "
+        "Signal decoder: a registered name "
+        f"({REGISTERED_MODEL_HELP}) or a trained "
         "model directory."
     ),
 )
@@ -339,8 +342,8 @@ def run_command(
     default="blip",
     show_default=True,
     help=(
-        f"Glitch decoder: a registered name ({'/'.join(MODELS)}) or a trained "
-        "model directory, e.g. .../out_blip_v2 for the rebuilt blip prior. "
+        "Glitch decoder: a registered name "
+        f"({REGISTERED_MODEL_HELP}) or a trained model directory. "
         "Keep 'blip' in a retrained directory's name (see "
         "analysis.model_registry.is_blip_like)."
     ),

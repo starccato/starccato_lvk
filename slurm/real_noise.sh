@@ -11,6 +11,7 @@
 #   STAGE, CLASS, BLIP_IFO, GLITCH_DET, SNR_REFERENCE_DET, RESULTS_ROOT, VENV
 #   REQUIRE_CLEAN_NOISE, MAX_MEAN_WHITENED_POWER
 #   FLOW, FMAX, NUM_WARMUP, NUM_SAMPLES, NUM_CHAINS
+#   ANALYSIS_DURATION
 #   TARGET_ACCEPT_PROB, MAX_TREE_DEPTH, MAP_NUM_STARTS, MAP_MAXITER
 #
 # Example pilot:
@@ -72,6 +73,14 @@ PREP_CLASSES=${PREP_CLASSES:-"noise inj_ccsn real_glitch"}
 SIGNAL_MODEL=${SIGNAL_MODEL:-ccsne}
 GLITCH_MODEL=${GLITCH_MODEL:-blip}
 TIME_MARGINAL=${TIME_MARGINAL:-}
+TIME_METHOD=${TIME_METHOD:-grid}
+POLARIZATION_MARGINAL=${POLARIZATION_MARGINAL:-}
+CONTINUOUS_OVERSAMPLE=${CONTINUOUS_OVERSAMPLE:-0}
+NESTED_LIVE_POINTS=${NESTED_LIVE_POINTS:-250}
+NESTED_MAX_SAMPLES=${NESTED_MAX_SAMPLES:-20000}
+NESTED_DLOGZ=${NESTED_DLOGZ:-0.1}
+NESTED_PROPOSAL=${NESTED_PROPOSAL:-gradient}
+NESTED_DIFFICULT_MODEL=${NESTED_DIFFICULT_MODEL:-}
 # Half-width in SECONDS of the marginalised t_c window. Unset reproduces the
 # historical +-25 ms, which was sized so a zero-centred grid could reach the
 # sky delay by chance. With the window centred on each hypothesis's predicted
@@ -80,6 +89,7 @@ TIME_MARGINAL=${TIME_MARGINAL:-}
 # 98% inside +-3 ms. Node count scales with the width, so this is the cheapest
 # available speedup.
 TC_HALF_WIDTH=${TC_HALF_WIDTH:-}
+ANALYSIS_DURATION=${ANALYSIS_DURATION:-1.0}
 FLOW=${FLOW:-300}
 FMAX=${FMAX:-800}
 NUM_WARMUP=${NUM_WARMUP:-500}
@@ -146,6 +156,7 @@ RUNNER_ARGS=(
   --outdir "${OUTDIR}"
   --flow "${FLOW}"
   --fmax "${FMAX}"
+  --analysis-duration "${ANALYSIS_DURATION}"
   --num-warmup "${NUM_WARMUP}"
   --num-samples "${NUM_SAMPLES}"
   --num-chains "${NUM_CHAINS}"
@@ -155,7 +166,19 @@ RUNNER_ARGS=(
   --map-maxiter "${MAP_MAXITER}"
   --signal-model "${SIGNAL_MODEL}"
   --glitch-model "${GLITCH_MODEL}"
+  --time-method "${TIME_METHOD}"
+  --continuous-oversample "${CONTINUOUS_OVERSAMPLE}"
+  --nested-live-points "${NESTED_LIVE_POINTS}"
+  --nested-max-samples "${NESTED_MAX_SAMPLES}"
+  --nested-dlogz "${NESTED_DLOGZ}"
+  --nested-proposal "${NESTED_PROPOSAL}"
 )
+if [[ -n "${POLARIZATION_MARGINAL}" ]]; then
+  RUNNER_ARGS+=(--polarization-marginal)
+fi
+if [[ -n "${NESTED_DIFFICULT_MODEL}" ]]; then
+  RUNNER_ARGS+=(--nested-difficult-model)
+fi
 if [[ -n "${TIME_MARGINAL:-}" ]]; then
   RUNNER_ARGS+=(--time-marginal)
 fi

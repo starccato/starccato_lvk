@@ -4,7 +4,20 @@ Study scripts are not library modules, so lack of import callers is not evidence
 that they are obsolete. This registry records their role and prevents accidental
 deletion of research provenance.
 
-## Production campaign
+## Current CCSN evidence-ranking paper
+
+For onboarding, run [the single-notebook example](../examples/burst_evidence_demo.ipynb).
+The full campaign's entry points are
+`burst_confirmation.py` (data/inference), `burst_confirmation_summary.py`
+(collection and ROC calculations), and `burst_confirmation_figures.py`
+(audited figures). Frozen surrogate artifacts are selected by
+`out_burst_confirmation/cohort.json`; their training provenance is in the guide.
+`burst_posterior_reconstruction.py` generates the current waveform illustration.
+
+These scripts reuse older-named helpers. Do not infer that an older module can
+be removed from its name or its position below.
+
+## Earlier real-noise campaign
 
 - `real_noise_event.py`: one event/class task for the real-noise campaign.
 - `real_noise_io.py`: shared campaign bundle and manifest I/O.
@@ -13,7 +26,7 @@ deletion of research provenance.
 - `paired_network_audit.py`: construct complete paired detector cohorts.
 - `real_noise_plots.py`: generate the real-noise manuscript figures and table.
 
-The production entry point is `slurm/submit_campaign.sh`. Large bundles, chains,
+That campaign's entry point is `slurm/submit_campaign.sh`. Large bundles, chains,
 and event products belong outside Git; committed summaries must retain enough
 metadata to identify their campaign and inputs.
 

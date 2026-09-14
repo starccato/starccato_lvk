@@ -65,9 +65,12 @@ sacct -X --starttime today \
 
 Every successful result records the manifest fingerprint, package versions,
 model-artifact hashes, injection identity, sampler configuration, per-detector
-evidences, NUTS diagnostics, MAP initialization summary, MorphLnZ/fallback
-status, and runtime. Failed convergence retains lightweight diagnostics below
-the event's `analysis/` directory and writes a failure JSON.
+evidences, NUTS diagnostics, MAP initialization summary, MorphLnZ status, and
+runtime. The production likelihood uses a trigger-centred 1 s crop of the
+stored 4 s strain bundle; the off-source PSD is unchanged. Nested sampling is
+disabled in the primary campaign. A failed NUTS or MorphLnZ term produces
+`analysis_valid: false` and non-finite odds, is excluded from summaries, and
+retains its bundle and lightweight diagnostics for investigation.
 
 ## 4. Scale
 

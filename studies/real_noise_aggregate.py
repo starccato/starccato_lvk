@@ -72,6 +72,17 @@ def main() -> None:
     if not rows:
         print(f"No result JSONs under {args.outdir/'results'}.")
         return
+    invalid_rows = [
+        row
+        for row in rows
+        if row.get("analysis_valid") is False
+        or not np.isfinite(float(row.get("log_odds", np.nan)))
+    ]
+    rows = [row for row in rows if row not in invalid_rows]
+    if not rows:
+        raise RuntimeError(
+            "No valid finite-odds analyses remain after excluding flagged rows."
+        )
     odds = {
         c: np.array(
             [r["log_odds"] for r in rows if r["cls"] == c], dtype=float
@@ -106,6 +117,17 @@ def main() -> None:
 
     summary = {
         "n_events": len(rows),
+        "n_invalid_analyses": len(invalid_rows),
+        "invalid_analyses": [
+            {
+                "index": int(row["index"]),
+                "cls": row["cls"],
+                "invalid_evidence_terms": row.get(
+                    "invalid_evidence_terms", []
+                ),
+            }
+            for row in invalid_rows
+        ],
         "n": {c: int(odds[c].size) for c in CLASSES},
         "classes": present_classes,
         "background_classes": background_classes,

@@ -30,9 +30,16 @@ enable_x64()
 # are evaluated at different instants and a trigger-centred glitch can be
 # rejected purely because the signal template cannot reach it. Marginalizing a
 # common t_c over the same window in both hypotheses removes that asymmetry.
-# +-25 ms covers the full geocentre-delay span (|dt| <= ~21 ms), so the signal
-# template can always reach a trigger-centred transient.
-_TC_HALF_WIDTH_S = 0.025
+# The window only has to absorb the trigger's OWN timing error once the known
+# geocentre delay is applied as a centre offset (see ``_time_grid``): measured
+# on 49 real O3b blips, |peak - trigger| is 0.24 ms median, 0.59 ms at p90 and
+# 12.1 ms at p99, so +-10 ms covers the population. The historical +-25 ms was
+# sized to let an UNCENTRED grid reach -dt_i for any sky (|dt| <= ~21 ms); with
+# ``tc_centre_detector`` set that span is applied, not searched, and the extra
+# nodes are pure cost. Running below ~21 ms WITHOUT centring is unsafe, and
+# ``run_bcr_posteriors`` refuses it.
+_TC_HALF_WIDTH_S = 0.010
+_TC_UNCENTRED_MIN_HALF_WIDTH_S = 0.021
 
 
 @dataclass
@@ -491,6 +498,7 @@ def _amplitude_union_nodes(b_t, c, log_amp_sigma: float):
         (_AMP_COARSE_NODES, n_t),
     )
 
+    c = jnp.maximum(c, 1e-300)
     snr2 = jnp.maximum(b_t**2 / c, 1e-30)
     # b <= 0 has no positive-amplitude peak (the likelihood is maximal as
     # A -> 0), so anchor the local set at the bottom of the range instead of
@@ -550,6 +558,24 @@ def _amplitude_quadratic(likelihood, params):
     return b, c
 
 
+def _direct_amplitude_coefficients(likelihood, params):
+    """One unit waveform yields every detector's exact amplitude quadratic."""
+    base = {
+        **params, **getattr(likelihood, "fixed_parameters", {}),
+        "log_amp": 0.0, "trigger_time": likelihood.trigger_time,
+        "gmst": likelihood.gmst,
+    }
+    sky = likelihood.waveform(likelihood.frequencies, base)
+    df = likelihood.frequencies[1] - likelihood.frequencies[0]
+    coefficients = []
+    for detector, band in zip(likelihood.detectors, likelihood.bands):
+        h = band.response(detector, sky, base)
+        b = 4 * df * jnp.sum(jnp.real(jnp.conj(h) * band.fd_data) / band.psd)
+        c = 4 * df * jnp.sum(jnp.abs(h)**2 / band.psd)
+        coefficients.append((b, c))
+    return coefficients
+
+
 def _time_grid(likelihood, tc_half_width: float, tc_centre: float = 0.0):
     """Static FFT time grid for the t_c marginal, centred on ``tc_centre``.
 
@@ -590,6 +616,171 @@ def _time_grid(likelihood, tc_half_width: float, tc_centre: float = 0.0):
     return keep, n_time, df, t[keep]
 
 
+class CompactProjection:
+    """Matched-filter coefficients for a template that occupies part of the segment.
+
+    The Starccato decoders emit 512 samples (0.125 s at 4096 Hz) which are
+    zero-padded to the analysis segment before the FFT, so every likelihood
+    evaluation pays for an rfft of the whole segment -- measured at 46% of the
+    per-evaluation cost at 4 s, and linear in a segment length we would like to
+    make LONGER (length is what gives the PSD the resolution to whiten lines).
+
+    Nothing in the matched filter needs that FFT. Bring the whitened data into
+    the time domain once and both inner products collapse onto the template's
+    own support:
+
+        <h|d>(lag m) = 2 F  sum_k core(k) y(start + k + m)
+        <h|h>        = 2 F^2 dt  core^T T core,   T(k,l) = R(|k - l|)
+
+    with ``y = irfft(d / S)`` carrying the detector's fixed delay and
+    ``R = irfft(1 / S)``. Both are exact rearrangements of the frequency-domain
+    sums (Parseval; the band is imposed by S = +inf, so the DC and Nyquist bins
+    vanish and the one-sided sum closes), not approximations -- the test suite
+    pins them against the frequency-domain path.
+
+    The precondition is a FIXED sky: the delay and antenna pattern are baked
+    into ``y`` at construction. With ``sample_sky`` the delay moves per sample
+    and this cannot be used.
+    """
+
+    def __init__(
+        self,
+        *,
+        frequencies: np.ndarray,
+        fd_data: np.ndarray,
+        psd: np.ndarray,
+        n_time: int,
+        core_start: int,
+        core_length: int,
+        lags: np.ndarray,
+        antenna: float,
+        delay: float,
+        dt: float,
+        continuous_oversample: int = 0,
+    ) -> None:
+        band = np.isfinite(psd)
+        inv_psd = np.where(band, 1.0 / np.where(band, psd, 1.0), 0.0)
+        whitened = np.where(band, fd_data, 0.0) * inv_psd
+        # the fixed delay is a pure phase, applied once here instead of on
+        # every evaluation
+        whitened = whitened * np.exp(2j * np.pi * frequencies * delay)
+        y = np.fft.irfft(whitened, n=n_time)
+        rows = (
+            core_start
+            + np.arange(core_length)[None, :]
+            + np.asarray(lags, dtype=np.int64)[:, None]
+        ) % n_time
+        self.y_lags = jnp.asarray(y[rows], dtype=jnp.float64)
+
+        kernel = np.fft.irfft(inv_psd, n=n_time)
+        # Exact circulant embedding of the symmetric Toeplitz quadratic.
+        embedding = np.concatenate([kernel[:core_length], [0.0], kernel[1:core_length][::-1]])
+        self.norm_spectrum = jnp.asarray(np.fft.rfft(embedding))
+        self.core_length = core_length
+        self.continuous_oversample = continuous_oversample
+        if continuous_oversample:
+            self.y_continuous = jnp.asarray(continuous_oversample * np.fft.irfft(whitened, n=n_time*continuous_oversample))
+            self.continuous_indices = jnp.asarray((core_start + np.arange(core_length))*continuous_oversample)
+            self.continuous_dt = dt / continuous_oversample
+        self.b_scale = 2.0 * float(antenna)
+        self.c_scale = 2.0 * float(antenna) ** 2 * float(dt)
+
+    def coefficients(self, core: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
+        """``(b(lag), c)`` for the unit-amplitude template ``core``."""
+        return (
+            self.b_scale * (self.y_lags @ core),
+            self.norm(core),
+        )
+
+
+    def norm(self, core):
+        padded = jnp.pad(core, (0, self.core_length))
+        convolution = jnp.fft.irfft(jnp.fft.rfft(padded) * self.norm_spectrum, n=2*self.core_length)
+        return self.c_scale * jnp.dot(core, convolution[:self.core_length])
+
+    def continuous_coefficients(self, core, time):
+        """Cubic interpolation of oversampled band-limited data, exact norm.
+
+        This interpolates the smooth matched-filter coefficients, not the
+        sharply peaked likelihood. Its accuracy is checked against direct
+        Fourier phase shifts, including between original data samples.
+        """
+        position = time / self.continuous_dt
+        integer = jnp.floor(position).astype(jnp.int32)
+        fraction = position - integer
+        indices = self.continuous_indices + integer
+        y = self.y_continuous
+        values = (
+            -fraction*(fraction-1)*(fraction-2)/6 * y[(indices-1) % y.size]
+            + (fraction+1)*(fraction-1)*(fraction-2)/2 * y[indices % y.size]
+            - (fraction+1)*fraction*(fraction-2)/2 * y[(indices+1) % y.size]
+            + (fraction+1)*fraction*(fraction-1)/6 * y[(indices+2) % y.size]
+        )
+        return self.b_scale*jnp.dot(core, values), self.norm(core)
+
+
+def _compact_projections(likelihood, params, keep, n_time, waveform, *, unit_antenna=False, continuous_oversample=0):
+    """One :class:`CompactProjection` per detector, or ``None`` if unusable."""
+    core_length = int(getattr(waveform, "original_num_samples", 0))
+    n_padded = int(getattr(waveform, "num_samples", 0))
+    window = getattr(waveform, "_window_jnp", None)
+    if core_length == 0 or n_padded != n_time or core_length > n_padded:
+        return None
+    core_start = (n_padded - core_length) // 2
+    if window is not None:
+        # the compact form assumes the segment window does not touch the
+        # template; at roll_off=0.01 over 4 s the taper is ~41 samples and the
+        # template sits in the middle, but check rather than assume
+        if not bool(
+            np.allclose(
+                np.asarray(window)[core_start : core_start + core_length], 1.0
+            )
+        ):
+            return None
+    projections = []
+    for ifo, band in zip(likelihood.detectors, likelihood.bands):
+        if np.isfinite(np.asarray(ifo.sliced_psd)[[0, -1]]).any():
+            return None  # the real-FFT normalization here excludes DC/Nyquist
+        if "fd_response" not in vars(ifo) and not {
+            "ra", "dec", "psi", "gmst", "trigger_time"
+        } <= set(params):
+            return None  # responding detector without a fixed sky
+        # _clone_no_response_detector patches fd_response onto the INSTANCE,
+        # so an instance attribute means the detector-local glitch clone
+        responds = "fd_response" not in vars(ifo)
+        if responds and hasattr(ifo, "antenna_pattern"):
+            pattern = ifo.antenna_pattern(
+                params["ra"], params["dec"], params["psi"], params["gmst"]
+            )
+            antenna = 1.0 if unit_antenna else float(pattern["p"])
+            # (trigger_time - epoch) FIRST: both are ~1.26e9, so adding the
+            # sub-millisecond geocentre delay before subtracting them costs
+            # seven digits and lands a ~1e-7 s timing error in the phase
+            delay = float(
+                ifo.delay_from_geocenter(
+                    params["ra"], params["dec"], params["gmst"]
+                )
+            ) + (float(params["trigger_time"]) - float(ifo.epoch))
+        else:                       # detector-local glitch: no response at all
+            antenna, delay = 1.0, 0.0
+        projections.append(
+            CompactProjection(
+                frequencies=np.asarray(ifo.sliced_frequencies),
+                fd_data=np.asarray(ifo.sliced_fd_data),
+                psd=np.asarray(ifo.sliced_psd),
+                n_time=n_time,
+                core_start=core_start,
+                core_length=core_length,
+                lags=keep,
+                continuous_oversample=continuous_oversample,
+                antenna=antenna,
+                delay=delay,
+                dt=float(waveform.dt),
+            )
+        )
+    return projections
+
+
 def _amplitude_time_coefficients(likelihood, params, keep, n_time, df):
     """Per-detector ``(b(t), c)`` for the unit-amplitude template.
 
@@ -615,15 +806,87 @@ def _amplitude_time_coefficients(likelihood, params, keep, n_time, df):
         "gmst": likelihood.gmst,
     }
     waveform_sky = likelihood.waveform(likelihood.frequencies, base)
+    n_freq = int(likelihood.frequencies.shape[0])
     coefficients = []
-    for ifo in likelihood.detectors:
-        psd = ifo.sliced_psd
-        h = ifo.fd_response(ifo.sliced_frequencies, waveform_sky, base)
-        x = jnp.conj(h) * ifo.sliced_fd_data / psd
+    for ifo, band in zip(likelihood.detectors, likelihood.bands):
+        h = band.response(ifo, waveform_sky, base)
+        # The irfft needs the full rfft grid, but only the in-band bins are
+        # non-zero there (the notched/out-of-band PSD is +inf), so the
+        # projection and the sums stay on the gathered band and only the
+        # scatter pays for the full length.
+        x = band.scatter(jnp.conj(h) * band.fd_data / band.psd, n_freq)
         b_t = 2.0 * n_time * df * jnp.fft.irfft(x, n=n_time)
-        c = 4.0 * jnp.sum(jnp.real(jnp.conj(h) * h) / psd) * df
+        c = 4.0 * jnp.sum(jnp.real(jnp.conj(h) * h) / band.psd) * df
         coefficients.append((b_t[keep], c))
     return coefficients
+
+
+def _coefficient_fn(likelihood, fixed_params, keep, n_time, df, sample_sky, sample_polarization=False, continuous_oversample=0):
+    """``params -> [(b(lag), c), ...]``, using the compact path when it applies.
+
+    Falls back to the frequency-domain path whenever the compact form's
+    preconditions do not hold (a sampled sky, a template that fills the
+    segment, a window that touches it). The two agree to ~1e-16.
+    """
+    compact = None
+    if not sample_sky:
+        compact = _compact_projections(
+            likelihood,
+            {
+                **dict(fixed_params),
+                "psi": fixed_params.get("psi", 0.0),
+                "trigger_time": likelihood.trigger_time,
+                "gmst": likelihood.gmst,
+            },
+            keep,
+            n_time,
+            likelihood.waveform,
+            unit_antenna=sample_polarization,
+            continuous_oversample=continuous_oversample,
+        )
+    if compact is None:
+        def _frequency_domain(params):
+            if continuous_oversample:
+                return _direct_amplitude_coefficients(likelihood, params)
+            return _amplitude_time_coefficients(
+                likelihood, params, keep, n_time, df
+            )
+
+        return _frequency_domain
+
+    core_waveform = likelihood.waveform.core_waveform
+    polarization_responses = []
+    if sample_polarization:
+        # For this plus-only source, F_plus(psi) is a spin-2 rotation. Delay
+        # stays fixed; the costly projections need only be computed once.
+        for ifo in likelihood.detectors:
+            if "fd_response" in vars(ifo):
+                polarization_responses.append(None)
+            else:
+                polarization_responses.append(tuple(
+                    float(ifo.antenna_pattern(fixed_params["ra"], fixed_params["dec"], angle, likelihood.gmst)["p"])
+                    for angle in (0.0, np.pi / 4)
+                ))
+
+    def _compact(params):
+        core = core_waveform({**params, "log_amp": 0.0})
+        coefficients = [
+            projection.continuous_coefficients(core, params["t_c"])
+            if continuous_oversample else projection.coefficients(core)
+            for projection in compact
+        ]
+        if sample_polarization:
+            rotated = []
+            for (b, c), response in zip(coefficients, polarization_responses):
+                f = 1.0 if response is None else (
+                    response[0] * jnp.cos(2 * params["psi"])
+                    + response[1] * jnp.sin(2 * params["psi"])
+                )
+                rotated.append((f * b, f**2 * c))
+            return rotated
+        return coefficients
+
+    return _compact
 
 
 def _build_numpyro_model(
@@ -637,6 +900,9 @@ def _build_numpyro_model(
     nsm_b: float | None = None,
     nsm_per_detector: bool = True,
     sample_sky: bool = False,
+    sample_polarization: bool = False,
+    sample_time: bool = False,
+    continuous_oversample: int = 0,
     t_c_sigma: float = 0.01,
     marginalize_amplitude: bool = False,
     marginalize_time: bool = False,
@@ -677,6 +943,12 @@ def _build_numpyro_model(
     factor is identical; for the coherent signal a single shared ``t_c`` moves
     every detector together and inter-detector coherence is preserved.
     """
+    if continuous_oversample < 0 or int(continuous_oversample) != continuous_oversample:
+        raise ValueError("continuous_oversample must be a nonnegative integer")
+    if continuous_oversample and not sample_time:
+        raise ValueError("continuous_oversample requires sampled continuous time")
+    if sample_time and (marginalize_time or sample_sky):
+        raise ValueError("sample_time cannot be combined with grid time or sampled sky")
     latent_names = list(latent_names)
     latent_sigma_arr = _normalise_latent_sigma(latent_sigma, latent_names)
     log_amp_sigma = float(log_amp_sigma)
@@ -731,6 +1003,9 @@ def _build_numpyro_model(
         tc_keep, tc_n_time, tc_df, tc_values = _time_grid(
             likelihood, tc_half_width, tc_centre
         )
+        tc_coefficients = _coefficient_fn(
+            likelihood, fixed_params, tc_keep, tc_n_time, tc_df, sample_sky, sample_polarization
+        )
         # Uniform prior over the in-window grid nodes: the 1/n_t weight is the
         # Occam factor for the time freedom, and it is identical in both
         # hypotheses because both use the same window.
@@ -745,6 +1020,15 @@ def _build_numpyro_model(
             else None
         )
 
+    continuous_coefficients = None
+    if sample_time and continuous_oversample:
+        n_time = 2 * (len(likelihood.frequencies) - 1)
+        continuous_coefficients = _coefficient_fn(
+            likelihood, fixed_params, np.array([0]), n_time,
+            float(likelihood.frequencies[1] - likelihood.frequencies[0]),
+            sample_sky, sample_polarization, continuous_oversample,
+        )
+
     def model():
         params = {}
         for idx, name in enumerate(latent_names):
@@ -756,6 +1040,10 @@ def _build_numpyro_model(
                 "log_amp", dist.Normal(0.0, log_amp_sigma)
             )
         params.update(fixed_params)
+        if sample_polarization and not sample_sky:
+            params["psi"] = numpyro.sample("psi", dist.Uniform(0.0, jnp.pi))
+        if sample_time:
+            params["t_c"] = numpyro.sample("t_c", dist.Uniform(tc_centre - tc_half_width, tc_centre + tc_half_width))
         if sample_sky:
             # Isotropic sky + small time offset, sampled so the COHERENT signal must
             # explain every detector jointly (an incoherent single-detector glitch
@@ -768,9 +1056,7 @@ def _build_numpyro_model(
             params["psi"] = numpyro.sample("psi", dist.Uniform(0.0, jnp.pi))
             params["t_c"] = numpyro.sample("t_c", dist.Normal(0.0, t_c_sigma))
         if marginalize_time:
-            coefficients = _amplitude_time_coefficients(
-                likelihood, params, tc_keep, tc_n_time, tc_df
-            )
+            coefficients = tc_coefficients(params)
             if marginalize_amplitude:
                 b_t_total = sum(b for b, _ in coefficients)
                 c_total = sum(c for _, c in coefficients)
@@ -840,28 +1126,32 @@ def _build_numpyro_model(
                     jax.scipy.special.logsumexp(log_like_t) + tc_log_weight
                 )
         elif marginalize_amplitude:
-            if nsm_terms is not None:
-                # Sum the per-detector eta-marginals at each amplitude, then
-                # integrate over the amplitude once (the detectors share A but
-                # not eta).
-                log_like_u = 0.0
-                for sub_like, dd_i, n_i in nsm_terms:
-                    b_i, c_i = _amplitude_quadratic(sub_like, params)
-                    gauss_i = amp_grid * b_i - 0.5 * amp_grid**2 * c_i
-                    log_like_u = log_like_u + _nsm(
-                        dd_i - 2.0 * gauss_i, dd_i, n_i
-                    )
+            per_detector = (continuous_coefficients(params) if continuous_coefficients is not None
+                            else _direct_amplitude_coefficients(likelihood, params))
+            coefficients = per_detector if nsm_terms is not None else [
+                (sum(b for b, _ in per_detector), sum(c for _, c in per_detector))
+            ]
+            if _AMP_QUAD_MODE == "union":
+                b_total = sum(b for b, _ in coefficients)
+                c_total = sum(c for _, c in coefficients)
+                u, log_w = _amplitude_union_nodes(jnp.atleast_1d(b_total), c_total, log_amp_sigma)
+                u, log_w = u[:, 0], log_w[:, 0]
+                amplitude = jnp.exp(u)
+                weights = dist.Normal(0.0, log_amp_sigma).log_prob(u) + log_w
             else:
-                b, c = _amplitude_quadratic(likelihood, params)
-                log_like_u = amp_grid * b - 0.5 * amp_grid**2 * c
+                amplitude = amp_grid
+                weights = u_log_prior + u_log_du
+            if nsm_terms is not None:
+                log_like_u = 0.0
+                for (b_i, c_i), (_, dd_i, n_i) in zip(coefficients, nsm_terms):
+                    gauss_i = amplitude * b_i - .5 * amplitude**2 * c_i
+                    log_like_u = log_like_u + _nsm(dd_i - 2 * gauss_i, dd_i, n_i)
+            else:
+                b, c = coefficients[0]
+                log_like_u = amplitude * b - .5 * amplitude**2 * c
                 if noise_scale_marginal:
-                    log_like_u = _nsm(
-                        dd_total - 2.0 * log_like_u, dd_total, n_total
-                    )
-            log_like = (
-                jax.scipy.special.logsumexp(log_like_u + u_log_prior)
-                + u_log_du
-            )
+                    log_like_u = _nsm(dd_total - 2 * log_like_u, dd_total, n_total)
+            log_like = jax.scipy.special.logsumexp(log_like_u + weights)
         else:
             if nsm_terms is not None:
                 log_like = 0.0
@@ -977,6 +1267,9 @@ def draw_conditional_time_and_log_amp(
     u_grid, u_log_prior, _ = _amplitude_grid(float(log_amp_sigma))
     amp_grid = jnp.exp(u_grid)
     keep, n_time, df, t_values = _time_grid(likelihood, tc_half_width, tc_centre)
+    coefficient_fn = _coefficient_fn(
+        likelihood, fixed_params, keep, n_time, df, False
+    )
     n_u, n_t = u_grid.shape[0], int(keep.size)
 
     dd_total = n_total = b_val = None
@@ -1003,9 +1296,7 @@ def draw_conditional_time_and_log_amp(
 
     def conditional_draw(z_row, key):
         params = {name: z_row[idx] for idx, name in enumerate(latent_names)}
-        coefficients = _amplitude_time_coefficients(
-            likelihood, {**params, **fixed}, keep, n_time, df
-        )
+        coefficients = coefficient_fn({**params, **fixed})
         amp = amp_grid[:, None]
         if nsm_book is not None:
             log_like = 0.0
@@ -1165,6 +1456,37 @@ def run_numpyro_sampling(
     )
 
 
+class NestedConvergenceError(RuntimeError):
+    """An evidence run stopped without satisfying its evidence criterion."""
+
+    def __init__(self, diagnostics):
+        self.diagnostics = diagnostics
+        super().__init__(f"Nested evidence incomplete: {diagnostics}")
+
+
+def _nested_diagnostics(results, *, dlogz):
+    # JAXNS exposes a bitmask; bit 2 means the remaining-evidence test passed.
+    reason = int(getattr(results, "termination_reason", 0))
+    logz = float(getattr(results, "log_Z_mean", np.nan))
+    error = float(getattr(results, "log_Z_uncert", np.nan))
+    return {
+        "termination_reason": reason,
+        "dlogz_target": float(dlogz),
+        "dlogz_reached": bool(reason & (1 << 2)),
+        "sample_budget_reached": bool(reason & 1),
+        "converged": bool(reason & (1 << 2)) and bool(
+            np.isfinite(logz) and np.isfinite(error) and error >= 0
+        ),
+        "logZ": logz,
+        "logZ_err": error,
+        "ess": float(getattr(results, "ESS", np.nan)),
+        "num_samples": int(getattr(results, "total_num_samples", 0)),
+        "num_likelihood_evaluations": int(
+            getattr(results, "total_num_likelihood_evaluations", 0)
+        ),
+    }
+
+
 def run_nested_sampling(
     likelihood: TransientLikelihoodFD,
     *,
@@ -1177,17 +1499,31 @@ def run_nested_sampling(
     max_samples: int = 2000,
     num_posterior_samples: int = 200,
     verbose: bool = True,
+    dlogz: float = 0.1,
+    gradient_guided: bool = True,
+    difficult_model: bool = False,
     noise_scale_marginal: bool = False,
     nsm_a: float = 100.0,
     nsm_b: float | None = None,
     nsm_per_detector: bool = True,
     sample_sky: bool = False,
+    sample_polarization: bool = False,
+    sample_time: bool = False,
+    continuous_oversample: int = 0,
     marginalize_amplitude: bool = False,
     marginalize_time: bool = False,
     tc_half_width: float = _TC_HALF_WIDTH_S,
     tc_centre: float = 0.0,
 ) -> LikelihoodRunResult:
-    """Run JIM nested sampling using the supplied likelihood."""
+    """Integrate until the remaining-evidence criterion is met.
+
+    The sample limit is a resource cap, never a successful convergence test.
+    ESS is recorded as a diagnostic and does not stop evidence integration.
+    """
+    if not np.isfinite(dlogz) or dlogz <= 0:
+        raise ValueError("dlogz must be finite and positive")
+    if num_live_points < 1 or max_samples <= num_live_points:
+        raise ValueError("max_samples must exceed positive num_live_points")
     model, _, _ = _build_numpyro_model(
         likelihood,
         latent_names,
@@ -1199,6 +1535,9 @@ def run_nested_sampling(
         nsm_b=nsm_b,
         nsm_per_detector=nsm_per_detector,
         sample_sky=sample_sky,
+        sample_polarization=sample_polarization,
+        sample_time=sample_time,
+        continuous_oversample=continuous_oversample,
         marginalize_amplitude=marginalize_amplitude,
         marginalize_time=marginalize_time,
         tc_half_width=tc_half_width,
@@ -1209,15 +1548,29 @@ def run_nested_sampling(
         model,
         constructor_kwargs=dict(
             num_live_points=num_live_points,
-            gradient_guided=True,
+            gradient_guided=gradient_guided,
+            difficult_model=difficult_model,
+            max_samples=max_samples,
             verbose=verbose,
         ),
-        termination_kwargs=dict(dlogZ=0.1, ess=100, max_samples=max_samples),
+        termination_kwargs=dict(dlogZ=dlogz, max_samples=max_samples),
     )
     run_key, sample_key = jax.random.split(rng_key)
     t0 = time.perf_counter()
     ns.run(run_key)
     runtime = time.perf_counter() - t0
+
+    raw = getattr(ns, "_results", None)
+    diagnostics = _nested_diagnostics(raw, dlogz=dlogz)
+    diagnostics.update(
+        sample_time=sample_time, sample_polarization=sample_polarization,
+        continuous_oversample=continuous_oversample,
+        gradient_guided=gradient_guided, difficult_model=difficult_model,
+        num_live_points=num_live_points,
+        max_samples=max_samples,
+    )
+    if not diagnostics["converged"]:
+        raise NestedConvergenceError(diagnostics)
 
     weighted_samples, log_weights = ns.get_weighted_samples()
     log_weights = np.asarray(log_weights)
@@ -1243,7 +1596,31 @@ def run_nested_sampling(
             logZ = float("nan")
             logZ_err = float("nan")
 
+    if continuous_oversample:
+        reference_model, _, _ = _build_numpyro_model(
+            likelihood, latent_names, latent_sigma, log_amp_sigma, fixed_params,
+            noise_scale_marginal=noise_scale_marginal, nsm_a=nsm_a, nsm_b=nsm_b,
+            nsm_per_detector=nsm_per_detector, sample_sky=sample_sky,
+            sample_polarization=sample_polarization, sample_time=sample_time,
+            marginalize_amplitude=marginalize_amplitude,
+            marginalize_time=marginalize_time, tc_half_width=tc_half_width,
+            tc_centre=tc_centre, continuous_oversample=0,
+        )
+        audit = {name: jnp.asarray(values[:16]) for name, values in samples.items()}
+        fast = jax.jit(jax.vmap(build_log_density_fn(model, {})))(audit)
+        exact = jax.jit(jax.vmap(build_log_density_fn(reference_model, {})))(audit)
+        delta = float(jnp.max(jnp.abs(fast-exact)))
+        diagnostics["projection_check_max_abs_log_density_error"] = delta
+        diagnostics["projection_check_draws"] = int(fast.size)
+        diagnostics["projection_valid"] = bool(np.isfinite(delta) and delta < .01)
+        if not diagnostics["projection_valid"]:
+            diagnostics["converged"] = False
+            raise NestedConvergenceError(diagnostics)
+
     extra = {
+        "nested_diagnostics": diagnostics,
+        "gradient_guided": gradient_guided,
+        "dlogz": dlogz,
         "weighted_samples": {
             name: np.asarray(values)
             for name, values in weighted_samples.items()

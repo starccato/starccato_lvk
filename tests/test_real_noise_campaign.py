@@ -161,6 +161,17 @@ def test_three_class_aggregation_and_table(tmp_path, monkeypatch):
                     "snr": snr,
                 }
             )
+    rows.append(
+        {
+            "campaign_id": "campaign-test",
+            "index": 99,
+            "cls": "real_glitch",
+            "log_odds": np.nan,
+            "snr": 30.0,
+            "analysis_valid": False,
+            "invalid_evidence_terms": ["glitch_L1"],
+        }
+    )
     (tmp_path / "results.json").write_text(json.dumps(rows))
 
     monkeypatch.setattr(
@@ -173,6 +184,14 @@ def test_three_class_aggregation_and_table(tmp_path, monkeypatch):
     summary = json.loads((tmp_path / "summary.json").read_text())
     assert summary["classes"] == ["noise", "inj_ccsn", "real_glitch"]
     assert summary["n_complete_class_groups"] == 5
+    assert summary["n_invalid_analyses"] == 1
+    assert summary["invalid_analyses"] == [
+        {
+            "index": 99,
+            "cls": "real_glitch",
+            "invalid_evidence_terms": ["glitch_L1"],
+        }
+    ]
     assert summary["auc_odds_signal_vs_inj_glitch"] is None
 
     run = real_noise_plots.load_run(tmp_path)
@@ -244,7 +263,9 @@ def test_analysis_failure_is_recorded_and_propagated(tmp_path, monkeypatch):
     }
     manifest["manifest_fingerprint"] = campaign._json_fingerprint(manifest)
     provenance = {"packages": {}, "models": {}}
-    monkeypatch.setattr(campaign, "_runtime_provenance", lambda models=(): provenance)
+    monkeypatch.setattr(
+        campaign, "_runtime_provenance", lambda models=(): provenance
+    )
 
     def fail_analysis(**_kwargs):
         raise ValueError("deliberate test failure")
@@ -264,3 +285,103 @@ def test_analysis_failure_is_recorded_and_propagated(tmp_path, monkeypatch):
     failure = json.loads((tmp_path / "failures" / "e0_noise.json").read_text())
     assert failure["error_type"] == "ValueError"
     assert failure["error"] == "deliberate test failure"
+
+
+def test_campaign_records_sampler_profile_and_flags_invalid_evidence(tmp_path, monkeypatch):
+    manifest = {
+        "schema_version": campaign.MANIFEST_SCHEMA_VERSION,
+        "campaign_id": "campaign-test",
+        "index": 0,
+        "detectors": ["L1"],
+        "glitch_det": "L1",
+        "blip_ifo": "L1",
+        "band": [300.0, 800.0],
+        "sky": {},
+        "snr": {"noise": 0.0},
+        "bundles": {"noise": {"L1": "unused.hdf5"}},
+    }
+    manifest["manifest_fingerprint"] = campaign._json_fingerprint(manifest)
+    monkeypatch.setattr(
+        campaign,
+        "_runtime_provenance",
+        lambda models=(): {"packages": {}, "models": {}},
+    )
+    captured = {}
+
+    def invalid_analysis(**kwargs):
+        captured.update(kwargs)
+        return {
+            "signal": {"logZ": np.nan, "logZ_err": np.nan},
+            "glitch": {"L1": 0.0},
+            "glitch_err": {"L1": 0.1},
+            "noise": {"L1": 0.0},
+            "bcr_log": np.nan,
+            "evidence_failures": 1,
+            "evidence_fallbacks": 0,
+            "evidence_status": {
+                "signal": {
+                    "method": "none",
+                    "status": "failed",
+                    "message": "NUTS convergence failure and nested disabled",
+                }
+            },
+        }
+
+    monkeypatch.setattr(campaign, "run_bcr_posteriors", invalid_analysis)
+    campaign.analyse_manifest(
+        manifest,
+        tmp_path,
+        num_warmup=10,
+        num_samples=20,
+        nsm=True,
+        classes=("noise",),
+        time_marginal=True,
+        time_method="sample",
+        polarization_marginal=True,
+        continuous_oversample=32,
+        nested_num_live_points=500,
+        nested_max_samples=50000,
+        nested_dlogz=0.05,
+        nested_gradient_guided=False,
+        nested_difficult_model=True,
+    )
+
+    row = json.loads((tmp_path / "results" / "e0_noise.json").read_text())
+    assert row["analysis_valid"] is False
+    assert row["invalid_evidence_terms"] == ["signal"]
+    assert row["sampler"]["nested_sampling"] == "required_dlogz"
+    for name, value in {
+        "time_method": "sample",
+        "polarization_marginal": True,
+        "continuous_oversample": 32,
+        "nested_num_live_points": 500,
+        "nested_max_samples": 50000,
+        "nested_dlogz": 0.05,
+        "nested_gradient_guided": False,
+        "nested_difficult_model": True,
+    }.items():
+        assert row["sampler"][name] == value
+        assert captured[name] == value
+    assert captured["allow_nested_fallback"] is False
+    assert captured["verify_logz_threshold"] is None
+    assert captured["analysis_duration"] == 1.0
+
+
+def test_narrow_time_window_requires_a_centre_detector():
+    """A sub-21 ms window only makes sense once the known delay is applied.
+
+    Uncentred, the signal hypothesis has to reach -dt_i (up to ~21 ms) to put
+    the burst on the trigger; a narrow uncentred window would forbid that and
+    reintroduce the timing asymmetry as a silent bias.
+    """
+    from starccato_lvk.analysis import run_bcr_posteriors
+
+    with pytest.raises(ValueError, match="tc_centre_detector"):
+        run_bcr_posteriors(
+            detectors=["L1"],
+            outdir="unused",
+            trigger_time=1.0,
+            time_marginal=True,
+            tc_half_width=0.005,
+            tc_centre_detector=None,
+        )

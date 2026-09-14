@@ -53,6 +53,7 @@ SIGNAL_MODEL=${SIGNAL_MODEL:-}
 GLITCH_MODEL=${GLITCH_MODEL:-}
 TIME_MARGINAL=${TIME_MARGINAL:-}
 TC_HALF_WIDTH=${TC_HALF_WIDTH:-}
+ANALYSIS_DURATION=${ANALYSIS_DURATION:-1.0}
 CPUS_PER_TASK=${CPUS_PER_TASK:-}
 # Override real_noise.sh's #SBATCH --mem / --time (directives cannot read the
 # environment, so these have to go on the sbatch command line). Needed for
@@ -131,7 +132,13 @@ sbatch_array() {
   [[ -n ${SIGNAL_MODEL} ]] && exports+=",SIGNAL_MODEL=${SIGNAL_MODEL}"
   [[ -n ${GLITCH_MODEL} ]] && exports+=",GLITCH_MODEL=${GLITCH_MODEL}"
   [[ -n ${TIME_MARGINAL} ]] && exports+=",TIME_MARGINAL=${TIME_MARGINAL}"
+  # Explicitly preserve the opt-in evidence model and sampler profile.
+  local setting
+  for setting in TIME_METHOD POLARIZATION_MARGINAL CONTINUOUS_OVERSAMPLE NESTED_LIVE_POINTS NESTED_MAX_SAMPLES NESTED_DLOGZ NESTED_PROPOSAL NESTED_DIFFICULT_MODEL; do
+    [[ -n ${!setting:-} ]] && exports+=",${setting}=${!setting}"
+  done
   [[ -n ${TC_HALF_WIDTH} ]] && exports+=",TC_HALF_WIDTH=${TC_HALF_WIDTH}"
+  exports+=",ANALYSIS_DURATION=${ANALYSIS_DURATION}"
   # aftercorr already requires the corresponding prep task to exit 0, so a
   # failed prep can never let its analysis run against a missing manifest.
   # What SLURM does NOT do by default is clean those tasks up: they sit

@@ -1,9 +1,10 @@
 import jax
 import jax.numpy as jnp
+import numpy as np
 # from flowMC.strategy.optimization import AdamOptimization
 from jax.scipy.special import logsumexp
 from jaxtyping import Array, Float
-from typing import Optional
+from typing import NamedTuple, Optional
 from scipy.interpolate import interp1d
 from starccato_lvk.jimgw.core.utils import log_i0
 from starccato_lvk.jimgw.core.prior import Prior
@@ -18,6 +19,46 @@ from starccato_lvk.jimgw.core.single_event.gps_times import (
 import logging
 from typing import Sequence
 from abc import abstractmethod
+
+
+class AnalysisBand(NamedTuple):
+    """The finite-PSD bins of one detector, gathered once.
+
+    The analysis band and the line notches are imposed by setting the PSD to
+    ``+inf`` (see ``multidet_data_prep._frequency_domain_representation``), so
+    every other bin contributes exactly zero to a matched-filter inner product.
+    Evaluating the detector response and the inner products on the gathered
+    bins alone is therefore algebraically identical to the full-grid sum, and
+    at the fiducial 4 s / 300-800 Hz configuration it is ~4x less work per
+    likelihood evaluation (1948 of 8193 bins survive). The waveform itself
+    still needs the full rfft grid -- only the projection and the sums shrink.
+    """
+
+    indices: Array
+    frequencies: Array
+    fd_data: Array
+    psd: Array
+
+    def response(self, detector, waveform_sky: dict, params: dict) -> Array:
+        h_sky = jax.tree_util.tree_map(
+            lambda h: h[self.indices], waveform_sky
+        )
+        return detector.fd_response(self.frequencies, h_sky, params)
+
+    def scatter(self, values: Array, n_freq: int) -> Array:
+        """Place band values back on the full rfft grid, zero elsewhere."""
+        return jnp.zeros(n_freq, dtype=values.dtype).at[self.indices].set(values)
+
+
+def _analysis_band(detector: Detector) -> AnalysisBand:
+    psd = np.asarray(detector.sliced_psd)
+    indices = jnp.asarray(np.flatnonzero(np.isfinite(psd)))
+    return AnalysisBand(
+        indices=indices,
+        frequencies=detector.sliced_frequencies[indices],
+        fd_data=detector.sliced_fd_data[indices],
+        psd=detector.sliced_psd[indices],
+    )
 
 
 class SingleEventLikelihood(LikelihoodBase):
@@ -123,6 +164,7 @@ class BaseTransientLikelihoodFD(SingleEventLikelihood):
         self.frequencies = _frequencies[0]
         self.trigger_time = trigger_time
         self.gmst = compute_gmst(self.trigger_time)
+        self.bands = [_analysis_band(detector) for detector in detectors]
 
     def evaluate(self, params: dict[str, Float], data: dict) -> Float:
         """Evaluate the log-likelihood for a given set of parameters.
@@ -147,19 +189,13 @@ class BaseTransientLikelihoodFD(SingleEventLikelihood):
         """Core likelihood evaluation method for frequency-domain transient events."""
         waveform_sky = self.waveform(self.frequencies, params)
         log_likelihood = 0.0
-        df = (
-            self.detectors[0].sliced_frequencies[1]
-            - self.detectors[0].sliced_frequencies[0]
-        )
-        for ifo in self.detectors:
-            freqs, ifo_data, psd = (
-                ifo.sliced_frequencies,
-                ifo.sliced_fd_data,
-                ifo.sliced_psd,
+        df = self.frequencies[1] - self.frequencies[0]
+        for ifo, band in zip(self.detectors, self.bands):
+            h_dec = band.response(ifo, waveform_sky, params)
+            match_filter_SNR = inner_product(
+                h_dec, band.fd_data, band.psd, df
             )
-            h_dec = ifo.fd_response(freqs, waveform_sky, params)
-            match_filter_SNR = inner_product(h_dec, ifo_data, psd, df)
-            optimal_SNR = inner_product(h_dec, h_dec, psd, df)
+            optimal_SNR = inner_product(h_dec, h_dec, band.psd, df)
             log_likelihood += match_filter_SNR - optimal_SNR / 2
         return log_likelihood
 
