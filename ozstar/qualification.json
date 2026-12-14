@@ -1,0 +1,24 @@
+{
+  "priors": {
+    "ccsne-pca8.npz": "8842a3b81eaf28db1a21041c52f7e790bd828d51e6ba356bcbccdc7e58fddd61",
+    "ccsne-vae-seed1.h5": "3b1cf2a0b5d82b5365e7ed179642c07bacf9db8e277ac449eb0145586c72ceda",
+    "blip-pca8.npz": "ab381c2d059052ed19d0fa0781f449955d41cb6aa46aac00d98388b5a31dbbcb",
+    "blip-vae5-seed0.h5": "8ccd85d7cea6d6b6125c47e6e5e6b4a4cd1fa5024ead291e370793b784870468"
+  },
+  "cohort": "e8a42077deda9e7b2b69e82da9ce1c4483ce019fe988ad964b77b4d91dfc9191",
+  "source_sha256": {
+    "evidence_comparison_models.py": "ac59b9220e5cd0a16acb89ba6586d5d7ec9b8d254666d53b1c87388347ad6b5c",
+    "run_frozen_coherence.py": "37868ed4bba7955d5d39a7ecf2d392069f2b2fd4d3d1c3bc57aa1157019e68f0",
+    "roc_rank.py": "5b9cc1d8a2806392b78aac877e96a0fe4b2be929167eec8143dbc9011d89421e",
+    "jim_likelihood.py": "5f992cc7c34b47aa948b3a8d57e67dc304610a7c16459aa37e967fcc940774c8"
+  },
+  "versions": {
+    "jax": "0.6.2",
+    "jaxlib": "0.6.2",
+    "jaxns": "2.6.9",
+    "numpyro": "0.19.0",
+    "numpy": "2.3.5",
+    "scipy": "1.18.1",
+    "h5py": "3.16.0"
+  }
+}
