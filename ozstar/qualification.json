@@ -1,4 +1,14 @@
 {
+  "availability_sha256": "63a808e743194fb65711961764848aec7dafff2c0387751b933cad0715e9ab29",
+  "baseline": {
+    "waveforms.csv": "e7ce86c8ac4a94169005f67f6a4ec5177c6190c74238c3df87bbcd3a8e4b0d85",
+    "outer-audit.csv": "2023e6e26606c31dcf80da4d856955798129b76ee3d69659eae56096d6ea1023",
+    "screen.jsonl": "ee469df475a756435b9c0570ad996d984298d83a8727fe113fb25811dfb98d0d",
+    "veto-intervals.csv": "c7b4ec04a04deb70e5c6107d43244ed74860ad252168e1b331d74b9eae563e53",
+    "history.json": "7aa938c71cd0b78f6d947ed6f53f223811f996c1415cca27a4e6d316631c4989",
+    "screen-summary.json": "d653861c4b23b9f207857f74e1c2511c7dc3acef3a1f6bc61f11b01385c6f833",
+    "wave-report.json": "6b4687c6bc8ecc794875e87ad19508d493198f0191801ab795bcb3fce3c42470"
+  },
   "priors": {
     "ccsne-pca8.npz": "8842a3b81eaf28db1a21041c52f7e790bd828d51e6ba356bcbccdc7e58fddd61",
     "ccsne-vae-seed1.h5": "3b1cf2a0b5d82b5365e7ed179642c07bacf9db8e277ac449eb0145586c72ceda",

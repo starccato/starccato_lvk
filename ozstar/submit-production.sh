@@ -3,25 +3,36 @@
 set -euo pipefail
 mode="${1:---help}"
 if [[ "$mode" == --help ]]; then
-    echo 'Usage: bash ozstar/submit-production.sh --preflight | --check | --launch'
+    echo 'Offline: --local-check (data, no seal) | --check (sealed run + data)'
+    echo 'SUBMITS with sbatch: --preflight (new run) | --launch (sealed array)'
     exit 0
 fi
-[[ $# == 1 && "$mode" =~ ^--(preflight|check|launch)$ ]] || exit 2
-export STAR_PACKAGE="$(cd "$(dirname "$0")" && pwd)"
-export STAR_REPO="$(git -C "$STAR_PACKAGE" rev-parse --show-toplevel)"
+[[ $# == 1 && "$mode" =~ ^--(local-check|preflight|check|launch)$ ]] || exit 2
+STAR_PACKAGE="$(cd "$(dirname "$0")" && pwd)"
+STAR_REPO="$(git -C "$STAR_PACKAGE" rev-parse --show-toplevel)"
+export STAR_PACKAGE STAR_REPO
 : "${STAR_PROJECT:?Set existing STAR_PROJECT}" "${STAR_RUN:?Set an absolute production run directory}"
 : "${STAR_DATA:?Set prepared prospective data directory}" "${STAR_EXCLUSIONS:?Set reviewed exclusion audit}"
+: "${STAR_EXCLUSIONS_SHA256:?Set independently approved audit digest}" "${STAR_BANK:?Set local seed-0 bank cache}"
 export STAR_ASSETS="${STAR_ASSETS:-$STAR_PROJECT/smoke-assets}"
 export STAR_PY="${STAR_PY:-$STAR_PROJECT/.venv/bin/python}"
 export PYTHONDONTWRITEBYTECODE=1
 unset PYTHONOPTIMIZE
-for p in "$STAR_PROJECT" "$STAR_RUN" "$STAR_DATA" "$STAR_EXCLUSIONS" "$STAR_ASSETS" "$STAR_PY"; do
+for p in "$STAR_PROJECT" "$STAR_RUN" "$STAR_DATA" "$STAR_EXCLUSIONS" "$STAR_ASSETS" "$STAR_PY" "$STAR_BANK"; do
     [[ "$p" = /* ]] || { echo "Not an absolute path: $p" >&2; exit 2; }
 done
 [[ -d "$STAR_PROJECT" && -d "$STAR_DATA" && -r "$STAR_EXCLUSIONS" && -x "$STAR_PY" ]]
 [[ -s "$(dirname "$STAR_DATA")/cohort.json" && -s "$(dirname "$STAR_DATA")/cohort.sha256" ]]
-export STAR_PROJECT STAR_RUN STAR_DATA STAR_EXCLUSIONS
-git -C "$STAR_REPO" diff --quiet e562e2ac3a15acd31083c45f5773c8c4d5327ea2 -- src studies
+export STAR_PROJECT STAR_RUN STAR_DATA STAR_EXCLUSIONS STAR_BANK STAR_EXCLUSIONS_SHA256
+source "$STAR_PACKAGE/env.sh"
+if [[ "$mode" == --preflight ]]; then
+    [[ ! -e "$STAR_RUN" && -d "$(dirname "$STAR_RUN")" ]] || exit 2
+fi
+if [[ "$mode" == --check || "$mode" == --launch ]]; then
+    "$STAR_PY" "$STAR_PACKAGE/production.py" check "$STAR_RUN"
+fi
+"$STAR_PY" "$STAR_PACKAGE/gate.py" --local-check --data "$STAR_DATA" --exclusions "$STAR_EXCLUSIONS"
+[[ "$mode" != --local-check ]] || exit 0
 if [[ "$mode" != --preflight ]]; then
     "$STAR_PY" "$STAR_PACKAGE/production.py" check "$STAR_RUN"
     [[ "$mode" == --launch ]] || exit 0

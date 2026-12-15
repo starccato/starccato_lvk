@@ -7,14 +7,6 @@
 set -euo pipefail
 cd "${STAR_PACKAGE:?}"
 source ./env.sh
-"$STAR_PY" - <<'PYCODE'
-from importlib.metadata import version
-import json
-q=json.load(open("qualification.json"))
-for name,expected in (q["versions"] | {"starccato-jax": "0.5.0"}).items():
-    if version(name) != expected:
-        raise SystemExit(f"{name}: expected {expected}, got {version(name)}")
-PYCODE
 "$STAR_PY" -u ./gate.py --data "$STAR_DATA" --out "$STAR_RUN/inventory.json" --exclusions "${STAR_EXCLUSIONS:?}"
 case=$("$STAR_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["cases"][0])' "$STAR_RUN/inventory.json")
 "$STAR_PY" -u ./run.py --mode preflight --case "$case"

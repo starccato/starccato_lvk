@@ -1,4 +1,11 @@
 {
+  "scope": "richers-selection-exposed-v1",
+  "truth": "Original seed-0 Richers simulations only; prior selection exposure, not blind generalization",
+  "seed": 20261216,
+  "selection": "SHA256(seed|pool|candidate_id) first 1000 passes, natural era/host mix; no replacements",
+  "assignment": "SHA256 assign/wave orders; cycle 339 physical keys and SNR 4,6,8,12,16; independent ra/dec/psi/offset domains",
+  "analysis": "Paired VAE-VAE minus PCA-PCA AUC separately vs blips and conditional noise; equal physical-key weight; half ties; 10000 paired key bootstraps PCG64 20261217, two 97.5% intervals",
+  "refinement_seed_offset": 10000000,
   "classes": [
     "real_glitch",
     "noise",
@@ -16,6 +23,10 @@
     "blip": {
       "path": "blip_train_grouped/pca8.npz",
       "sha256": "ab381c2d059052ed19d0fa0781f449955d41cb6aa46aac00d98388b5a31dbbcb"
+    },
+    "blip_vae": {
+      "path": "blip_train_grouped/vae5_seed0/model.h5",
+      "sha256": "8ccd85d7cea6d6b6125c47e6e5e6b4a4cd1fa5024ead291e370793b784870468"
     }
   },
   "band": [

@@ -18,6 +18,7 @@ import run_frozen_coherence as rf
 from roc_campaign import save
 from starccato_jax.vae import StarccatoVAE
 from weighted_surrogate_models import WeightedLinear
+from policy import QUALIFIED, fit_seed, model_pins, package_hashes
 
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ['STAR_DATA']).resolve()
@@ -38,6 +39,7 @@ def group_is_verified(group):
     assert d['cohort_sha256'] == em.sha(PLAN)
     for name, checksum in d['bundle_sha256'].items():
         p = DATA / group / Path(*Path(name).parts[-2:])
+        assert not (p.parent / p.stem).exists(), 'Alternate bundle directory'
         assert em.sha(p) == checksum, p
     return d
 
@@ -55,8 +57,14 @@ def main():
     mode=args.mode
     assert args.case in INVENTORY['cases'], args.case
     p = ASSETS / 'priors'
-    hashes = {key: em.sha(p / key) for key in ('ccsne-pca8.npz','ccsne-vae-seed1.h5','blip-pca8.npz','blip-vae5-seed0.h5')}
-    assert hashes == dict(zip(hashes, (COHORT['models']['pca']['sha256'],COHORT['models']['vae']['sha256'],COHORT['models']['blip']['sha256'],'8ccd85d7cea6d6b6125c47e6e5e6b4a4cd1fa5024ead291e370793b784870468')))
+    fixture = INVENTORY['fixture']
+    assert em.sha(PLAN) == INVENTORY['cohort_sha256']
+    if fixture:
+        assert em.sha(PLAN) == QUALIFIED['cohort']
+    elif mode != 'preflight':
+        from production import checked_groups
+        checked_groups(RUN)
+    hashes = model_pins(ASSETS, COHORT, fixture)
     pca = {'ccsne': WeightedLinear(p/'ccsne-pca8.npz'), 'blip': rf.SavedLinear(p/'blip-pca8.npz')}
     vae = {family: StarccatoVAE(str(ASSETS/'models'/f'{family}-vae')) for family in ('ccsne', 'blip')}
     original = em.am.prepare_multi_detector_data
@@ -65,9 +73,12 @@ def main():
     config = dict(priors=hashes,cohort=em.sha(PLAN),groups=list(GROUPS), inventory=em.sha(RUN/'inventory.json'), source_sha256=sources,
                   driver=em.sha(__file__),weights=WEIGHTS,band=COHORT['band'],roll_off=COHORT['roll_off'],
                   versions={p:md.version(p) for p in ('jax','jaxlib','jaxns','numpyro','numpy','scipy','h5py')})
-    qualified=json.loads((HERE/'qualification.json').read_text())
+    qualified=QUALIFIED
     assert config['versions']==qualified['versions'], 'Dependency versions differ from Mac qualification; pin versions or requalify Linux in isolation'
     assert config['source_sha256']==qualified['source_sha256'], 'Inference sources differ from qualified campaign'
+    if not fixture:
+        assert md.version('starccato-jax') == '0.5.0'
+        config.update(package=package_hashes(), starccato_jax='0.5.0', scope=COHORT['scope'])
     config_path=RUN/'config.json'
     if config_path.exists():
         assert config == json.loads(config_path.read_text()), 'Frozen run config changed'
@@ -112,7 +123,7 @@ def main():
                 for refinement,(nlive,slices) in enumerate(((500,10),(1000,20))):
                     pair=[]
                     for repeat in range(2):
-                        seed=600000+gi*10000+ci*1000+ki*100+ti*10+repeat+1000000*refinement
+                        seed=fit_seed(gi,ci,ki,ti,repeat,refinement)
                         check=out/f'{term}-{seed}.json'
                         started = monotonic()
                         if check.exists(): row=json.loads(check.read_text())

@@ -13,6 +13,12 @@ cases=$("$STAR_PY" ./production.py cases "$shared" "${SLURM_ARRAY_TASK_ID:?}")
 mapfile -t cases <<< "$cases"
 test "${#cases[@]}" -eq 3
 failed=0
+keep_failure() {
+    local archive
+    archive=$(mktemp "$shared/failed-${case}-${SLURM_JOB_ID:?}.XXXXXX")
+    tar -cf "$archive" -C "$scratch" .
+    printf 'Retained failed diagnostics: %s\n' "$archive" >&2
+}
 for case in "${cases[@]}"; do
     if "$STAR_PY" case_archive.py check --shared "$shared" --case "$case"; then
         printf '%s SKIP verified %s\n' "$(date -u +%FT%TZ)" "$case"
@@ -22,13 +28,17 @@ for case in "${cases[@]}"; do
         test "$rc" -eq 3 || exit "$rc"
     fi
     scratch=$(mktemp -d "${JOBFS:?Request node-local scratch}/star-$case.XXXXXX")
-    cp "$shared/inventory.json" "$shared/config.json" "$scratch/"
+    cp "$shared/inventory.json" "$shared/config.json" "$shared/launch-ready.json" "$scratch/"
     mkdir "$scratch/results"
     printf '%s CASE START %s\n' "$(date -u +%FT%TZ)" "$case"
     if STAR_RUN="$scratch" "$STAR_PY" -u run.py --mode pilot --case "$case" 2>&1 | tee "$scratch/case.log"; then
-        "$STAR_PY" case_archive.py publish --shared "$shared" --scratch "$scratch" --case "$case"
+        if ! "$STAR_PY" case_archive.py publish --shared "$shared" --scratch "$scratch" --case "$case"; then
+            keep_failure
+            exit 1
+        fi
         printf '%s CASE DONE %s\n' "$(date -u +%FT%TZ)" "$case"
     else
+        keep_failure
         printf '%s CASE FAILED %s\n' "$(date -u +%FT%TZ)" "$case" >&2
         failed=1
     fi
