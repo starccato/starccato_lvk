@@ -1,0 +1,47 @@
+{
+  "id": "H1_999999",
+  "host": "H1",
+  "catalog_row": 999999,
+  "gps": 1000000000.0,
+  "catalog_snr": 20.0,
+  "peak_frequency": 400.0,
+  "target_network_snr": 4.0,
+  "ccsn_validation_index": 0,
+  "arrival_offset_seconds": 0.0,
+  "sky": {
+    "ra": 1.0,
+    "dec": 0.1,
+    "psi": 2.0,
+    "t_c": 0.0
+  },
+  "data_sources": {
+    "real_glitch": {
+      "H1": {
+        "source_gps": 1000000000.0,
+        "analysis_gps": 1000000000.0,
+        "source_minus_analysis_seconds": 0.0,
+        "shifted": false
+      },
+      "L1": {
+        "source_gps": 1000000000.0,
+        "analysis_gps": 1000000000.0,
+        "source_minus_analysis_seconds": 0.0,
+        "shifted": false
+      }
+    },
+    "noise": {
+      "H1": {
+        "source_gps": 999999900.0,
+        "analysis_gps": 999999900.0,
+        "source_minus_analysis_seconds": 0.0,
+        "shifted": false
+      },
+      "L1": {
+        "source_gps": 999999900.0,
+        "analysis_gps": 999999900.0,
+        "source_minus_analysis_seconds": 0.0,
+        "shifted": false
+      }
+    }
+  }
+}

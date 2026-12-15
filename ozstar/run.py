@@ -1,6 +1,8 @@
 """Bounded, isolated evidence pilot. Never writes to source/data folders."""
 import argparse
 import itertools
+from datetime import datetime, timezone
+from time import monotonic
 import os
 import json
 from pathlib import Path
@@ -112,15 +114,17 @@ def main():
                     for repeat in range(2):
                         seed=600000+gi*10000+ci*1000+ki*100+ti*10+repeat+1000000*refinement
                         check=out/f'{term}-{seed}.json'
+                        started = monotonic()
                         if check.exists(): row=json.loads(check.read_text())
                         else:
-                            print('START',kind,case,term,seed,nlive,flush=True)
+                            print(datetime.now(timezone.utc).isoformat(timespec='seconds'), 'FIT START',kind,case,term,seed,nlive,flush=True)
                             row=(rf.run_term(case,term,pca,shift,seed,nlive,slices) if kind=='pca'
                                  else rr.vae_term(case,term,vae[family],shift,seed,nlive,slices,out))
                             row['model_sha256']=hashes[{('pca','ccsne'):'ccsne-pca8.npz',('pca','blip'):'blip-pca8.npz',('vae','ccsne'):'ccsne-vae-seed1.h5',('vae','blip'):'blip-vae5-seed0.h5'}[kind,family]]
                             save(check,row)
                         pair.append(row)
-                        print('DONE',kind,case,term,seed,row['logZ'],row['error'],row['valid'],flush=True)
+                        print(datetime.now(timezone.utc).isoformat(timespec='seconds'), 'FIT DONE',kind,case,term,seed,
+                              f'{monotonic()-started:.1f}s',row['logZ'],row['error'],row['valid'],flush=True)
                     data['terms'][kind][term]=pair
                     save(path,data)
                     if rf.pair_ok(pair): break

@@ -43,5 +43,5 @@ print('Inputs and pinned package versions checked. Scientific checks run on the 
 PY
 if ((check)); then exit 0; fi
 mkdir -p "$project/logs" "$(dirname "$STAR_RUN")"
-job=$(sbatch --parsable --account="${STAR_ACCOUNT:-oz303}" --output="$project/logs/smoke-%j.log" "$STAR_PACKAGE/smoke-packed.sbatch")
+job=$(sbatch --parsable --export=ALL --account="${STAR_ACCOUNT:-oz303}" --output="$project/logs/smoke-%j.log" "$STAR_PACKAGE/smoke-packed.sbatch")
 printf 'Submitted smoke job %s\nRun: %s\nLog: %s\n' "$job" "$STAR_RUN" "$project/logs/smoke-${job%%;*}.log"

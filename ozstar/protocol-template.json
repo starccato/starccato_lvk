@@ -1,0 +1,42 @@
+{
+  "classes": [
+    "real_glitch",
+    "noise",
+    "inj_ccsn"
+  ],
+  "models": {
+    "pca": {
+      "path": "starccato_lvk/out_weighted_surrogate_comparison/pca_time8.npz",
+      "sha256": "8842a3b81eaf28db1a21041c52f7e790bd828d51e6ba356bcbccdc7e58fddd61"
+    },
+    "vae": {
+      "path": "starccato_lvk/out_weighted_surrogate_comparison/vae_time_seed1/model.h5",
+      "sha256": "3b1cf2a0b5d82b5365e7ed179642c07bacf9db8e277ac449eb0145586c72ceda"
+    },
+    "blip": {
+      "path": "blip_train_grouped/pca8.npz",
+      "sha256": "ab381c2d059052ed19d0fa0781f449955d41cb6aa46aac00d98388b5a31dbbcb"
+    }
+  },
+  "band": [
+    300,
+    800
+  ],
+  "roll_off": 0.4,
+  "source_h_cross": 0,
+  "known_sky": true,
+  "integrate_psi": true,
+  "weights": {
+    "noise": 0.5,
+    "blip": 0.25,
+    "independent_ccsn": 0.25
+  },
+  "ns": {
+    "nlive": 500,
+    "slices": 10,
+    "repeats": 2,
+    "dlogz": 0.1,
+    "max_samples": 80000,
+    "refinement": "failed pairs only: two NS1000/slices20 repeats; retain original failures"
+  }
+}
