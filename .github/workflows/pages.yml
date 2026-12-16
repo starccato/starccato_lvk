@@ -28,10 +28,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Check static entry point
-        run: test -s docs/science/index.html
+      - name: Build science documentation
+        run: |
+          pipx run uv run --no-project --python 3.12 --with-requirements docs/science/requirements.txt \
+            sphinx-build -W -b html docs/science docs/science/_build/html
+          test -s docs/science/_build/html/blip.html
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
         with:
-          path: docs/science
+          path: docs/science/_build/html
       - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
         id: deployment
