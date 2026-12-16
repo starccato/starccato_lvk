@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blip prior · STARCCATO-LVK</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <a href="./"><svg aria-hidden="true" width="38" height="32" viewBox="0 0 38 32"><path fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" d="M0 16h8l3-6 4 18L20 3l4 19 4-10 2 4h8"/></svg>STARCCATO<span>LVK</span></a>
+  <nav aria-label="Research notes">
+    <a href="ccsn.html">CCSN prior</a>
+    <a href="blip.html" aria-current="page">Blip prior</a>
+    <a href="inference.html">Inference</a>
+    <a href="roc.html">ROC curves</a>
+  </nav>
+</header>
+<main id="main" tabindex="-1">
+<p class="kicker">02 / 04 &nbsp; · &nbsp; Glitch model</p>
+<h1>Blip prior</h1>
+<p class="lead">Blips are brief detector glitches. Does a model learn their shape better from whitened data directly, or after a low-rank denoising step?</p>
+<div class="pair">
+  <div>
+    <h2>From strain to a short core</h2>
+    <p>For each Gravity Spy Blip, we estimate the noise power spectral density (PSD) from 64 s in the same detector, ending 0.5 s before the 4 s analysis window. We taper and whiten that window in the 300–800 Hz band, excluding narrow lines, then cut a peak-aligned 0.125 s core (512 samples at 4,096 Hz).</p>
+  </div>
+  <div>
+    <h2>One split, two training targets</h2>
+    <p>We split real events before adding both signs. All models share the same nested O3 training sets and 150 loud O3a validation Blips (catalogue signal-to-noise ratio ≥25). Direct fits skip projection. The control first projects onto eight components learned from training alone. Both stay whitened, unlike earlier denoised fits converted back to strain.</p>
+  </div>
+</div>
+<figure>
+  <div class="legend"><span class="dot">Direct</span><span class="square">Rank-8 projection</span></div>
+  <div class="pair panels">
+    <div>
+      <h2>500 training events</h2>
+      <img src="blip-500.svg" alt="Direct versus projected mean squared error: PCA5 0.1422 vs 0.1409; PCA8 0.1364 vs 0.1344; VAE5 0.1459 vs 0.1503.">
+    </div>
+    <div>
+      <h2>1,000 training events</h2>
+      <img src="blip-1000.svg" alt="Direct versus projected mean squared error: PCA5 0.1419 vs 0.1412; PCA8 0.1365 vs 0.1358; VAE5 0.1451 vs 0.1504.">
+    </div>
+  </div>
+  <figcaption>Rows give model and dimension. Points show mean squared error on the same noisy, unprojected cores (seed 0; left is lower). We reconstruct by PCA least squares or the VAE encoder mean, reapply the event frequency mask and compare centered, unit-RMS shapes. We average over both signs, then over events.</figcaption>
+</figure>
+<p class="note"><strong>Shape only.</strong> Skipping projection reduced VAE5 error but not PCA error at either size. Models can fit noise, and validation informed early stopping. This <a href="https://github.com/starccato/starccato_lvk/blob/main/studies/blip_shapes/README.md">development study</a> has no faint or O3b validation and no detection ROC.</p>
+</main>
+<footer>
+  <a href="https://github.com/starccato/starccato_lvk">Source on GitHub</a>
+  <a href="inference.html">Inference <span aria-hidden="true">→</span></a>
+</footer>
+</body>
+</html>

@@ -1,5 +1,7 @@
 # starccato_lvk
 
+[Research notes](https://starccato.github.io/starccato_lvk/): CCSN and Blip priors, Bayesian inference, and historical paired ROC curves.
+
 **For a small end-to-end example, open [burst_evidence_demo.ipynb](examples/burst_evidence_demo.ipynb) and Run All.**
 The single notebook embeds training arrays and nine prepared real-data cases,
 fits PCA surrogates, computes fresh lnZ/lnBCR, and plots ROC curves on a CPU.

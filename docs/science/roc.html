@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ROC curves · STARCCATO-LVK</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <a href="./"><svg aria-hidden="true" width="38" height="32" viewBox="0 0 38 32"><path fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" d="M0 16h8l3-6 4 18L20 3l4 19 4-10 2 4h8"/></svg>STARCCATO<span>LVK</span></a>
+  <nav aria-label="Research notes">
+    <a href="ccsn.html">CCSN prior</a>
+    <a href="blip.html">Blip prior</a>
+    <a href="inference.html">Inference</a>
+    <a href="roc.html" aria-current="page">ROC curves</a>
+  </nav>
+</header>
+<main id="main" tabindex="-1">
+<p class="kicker">04 / 04 &nbsp; · &nbsp; Historical experiment</p>
+<h1>ROC curves</h1>
+<p class="lead">With the historical priors, both scores separated CCSN injections from selected real Blips more clearly than from off-trigger background.</p>
+<p>Both families scored the same 95 usable groups out of 100 planned in the 14 December 2026 study (285 cases). Each group contains an O3b Blip, an off-trigger background and that background with one distinct Richers simulation injected at network signal-to-noise ratio 4, 6, 8, 12 or 16.</p>
+<figure>
+  <div class="legend"><span class="solid">PCA8 / PCA8</span><span class="dashed">VAE5 / VAE5</span><span class="chance">Chance</span></div>
+  <div class="pair panels">
+    <div>
+      <h2>CCSN vs real Blips</h2>
+      <img src="roc-blips.svg" alt="Both empirical step curves climb steeply near zero false positives, reaching the upper left well above the chance diagonal.">
+      <dl><dt>PCA / PCA</dt><dd>AUC 0.960 [0.933, 0.981]</dd><dt>VAE / VAE</dt><dd>AUC 0.954 [0.926, 0.977]</dd></dl>
+    </div>
+    <div>
+      <h2>CCSN vs off-trigger background</h2>
+      <img src="roc-background.svg" alt="Both empirical curves rise steeply, then flatten near a true positive rate of 0.9 over much of the horizontal axis.">
+      <dl><dt>PCA / PCA</dt><dd>AUC 0.871 [0.809, 0.927]</dd><dt>VAE / VAE</dt><dd>AUC 0.890 [0.833, 0.940]</dd></dl>
+    </div>
+  </div>
+  <figcaption>Empirical receiver operating characteristic (ROC) for each signal / Blip prior pair. Lowering the <a href="inference.html">ln BCR threshold</a> accepts more injections (vertical) and more negatives (horizontal), each as a fraction of 95. The diagonal is chance. Values are area under the curve (AUC) with 95% percentile intervals from 20,000 paired resamples of whole groups.</figcaption>
+</figure>
+<div class="pair">
+  <div>
+    <h2>How much can we resolve?</h2>
+    <p>One false positive changes the rate by 1/95 (1.05 percentage points). These data cannot calibrate rare false alarms. Both paired 95% intervals for PCA minus VAE AUC span zero: [−0.003, 0.017] for Blips and [−0.048, 0.002] for background.</p>
+  </div>
+  <div>
+    <h2>Historical test only</h2>
+    <p>The Blip priors came from the earlier denoised O3a study. We used synthetic detector pairings, known sky positions and a previously examined simulation bank. No prospective run was performed. The <a href="blip.html">new direct-whitened fits</a> have no ROC yet.</p>
+  </div>
+</div>
+</main>
+<footer>
+  <a href="https://github.com/starccato/starccato_lvk">Source on GitHub</a>
+  <a href="./">Overview <span aria-hidden="true">→</span></a>
+</footer>
+</body>
+</html>

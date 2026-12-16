@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 462 289" role="img" aria-labelledby="title desc">
+<title id="title">Blip shape error by training representation</title><desc id="desc">Mean squared error on 150 loud validation events after fitting 500 real events. Circles: direct. Squares: rank-eight projection before fitting.</desc>
+<g font-family="Arial, sans-serif" font-size="16" fill="#415c6b">
+<polyline points="93.00,12.00 93.00,225.00" fill="none" stroke="#dce6e9" stroke-width="1" stroke-dasharray="none" stroke-linejoin="round"/>
+<text transform="translate(93.0 248) rotate(0)" text-anchor="middle" fill="#415c6b" font-weight="400">0.130</text>
+<polyline points="159.00,12.00 159.00,225.00" fill="none" stroke="#dce6e9" stroke-width="1" stroke-dasharray="none" stroke-linejoin="round"/>
+<text transform="translate(159.00000000000006 248) rotate(0)" text-anchor="middle" fill="#415c6b" font-weight="400">0.135</text>
+<polyline points="225.00,12.00 225.00,225.00" fill="none" stroke="#dce6e9" stroke-width="1" stroke-dasharray="none" stroke-linejoin="round"/>
+<text transform="translate(225.0000000000001 248) rotate(0)" text-anchor="middle" fill="#415c6b" font-weight="400">0.140</text>
+<polyline points="291.00,12.00 291.00,225.00" fill="none" stroke="#dce6e9" stroke-width="1" stroke-dasharray="none" stroke-linejoin="round"/>
+<text transform="translate(290.9999999999998 248) rotate(0)" text-anchor="middle" fill="#415c6b" font-weight="400">0.145</text>
+<polyline points="357.00,12.00 357.00,225.00" fill="none" stroke="#dce6e9" stroke-width="1" stroke-dasharray="none" stroke-linejoin="round"/>
+<text transform="translate(356.9999999999999 248) rotate(0)" text-anchor="middle" fill="#415c6b" font-weight="400">0.150</text>
+<polyline points="423.00,12.00 423.00,225.00" fill="none" stroke="#dce6e9" stroke-width="1" stroke-dasharray="none" stroke-linejoin="round"/>
+<text transform="translate(422.9999999999999 248) rotate(0)" text-anchor="middle" fill="#415c6b" font-weight="400">0.155</text>
+<text transform="translate(67 53) rotate(0)" text-anchor="end" fill="#112f41" font-weight="700">PCA5</text>
+<polyline points="93.00,35.00 254.19,35.00" fill="none" stroke="#007568" stroke-width="2" stroke-dasharray="none" stroke-linejoin="round"/>
+<circle cx="254.19" cy="35" r="6" fill="#007568"/>
+<text transform="translate(266.19 40) rotate(0)" text-anchor="start" fill="#007568" font-weight="600">0.1422</text>
+<polyline points="93.00,61.00 237.27,61.00" fill="none" stroke="#7043ad" stroke-width="2" stroke-dasharray="none" stroke-linejoin="round"/>
+<rect x="232.27" y="56" width="10" height="10" fill="#7043ad"/>
+<text transform="translate(249.27 66) rotate(0)" text-anchor="start" fill="#7043ad" font-weight="600">0.1409</text>
+<text transform="translate(67 123) rotate(0)" text-anchor="end" fill="#112f41" font-weight="700">PCA8</text>
+<polyline points="93.00,105.00 177.71,105.00" fill="none" stroke="#007568" stroke-width="2" stroke-dasharray="none" stroke-linejoin="round"/>
+<circle cx="177.71" cy="105" r="6" fill="#007568"/>
+<text transform="translate(189.71 110) rotate(0)" text-anchor="start" fill="#007568" font-weight="600">0.1364</text>
+<polyline points="93.00,131.00 150.86,131.00" fill="none" stroke="#7043ad" stroke-width="2" stroke-dasharray="none" stroke-linejoin="round"/>
+<rect x="145.86" y="126" width="10" height="10" fill="#7043ad"/>
+<text transform="translate(162.86 136) rotate(0)" text-anchor="start" fill="#7043ad" font-weight="600">0.1344</text>
+<text transform="translate(67 193) rotate(0)" text-anchor="end" fill="#112f41" font-weight="700">VAE5</text>
+<polyline points="93.00,175.00 303.24,175.00" fill="none" stroke="#007568" stroke-width="2" stroke-dasharray="none" stroke-linejoin="round"/>
+<circle cx="303.24" cy="175" r="6" fill="#007568"/>
+<text transform="translate(315.24 180) rotate(0)" text-anchor="start" fill="#007568" font-weight="600">0.1459</text>
+<polyline points="93.00,201.00 361.55,201.00" fill="none" stroke="#7043ad" stroke-width="2" stroke-dasharray="none" stroke-linejoin="round"/>
+<rect x="356.55" y="196" width="10" height="10" fill="#7043ad"/>
+<text transform="translate(373.55 206) rotate(0)" text-anchor="start" fill="#7043ad" font-weight="600">0.1503</text>
+<text transform="translate(258 278) rotate(0)" text-anchor="middle" fill="#112f41" font-weight="600">Mean squared error</text>
+</g></svg>
